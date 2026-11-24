@@ -8471,7 +8471,24 @@ DELIMITER ;
             old_count = self.admin_query(reader, f"SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA={sql_literal(APP_SCHEMA)} AND TABLE_NAME='like_old';").strip()
             if old_count != "0":
                 raise HarnessError(f"final {role} old table remains")
-        print(f"create_table_like_swap_crash_restart_converged checkpoint={drop_stop.file}:{drop_stop.position} foreign_keys_not_copied=true")
+
+        def definition(reader: str) -> tuple[str, str, str, str]:
+            table = self.admin_query(reader, f"SELECT ENGINE,TABLE_COLLATION FROM information_schema.TABLES WHERE TABLE_SCHEMA={sql_literal(APP_SCHEMA)} AND TABLE_NAME='like_base';").strip()
+            columns = self.admin_query(reader, f"SELECT COLUMN_NAME,ORDINAL_POSITION,LOWER(COLUMN_TYPE),IS_NULLABLE,COALESCE(COLUMN_DEFAULT,'<NULL>'),LOWER(EXTRA),COALESCE(CHARACTER_SET_NAME,''),COALESCE(COLLATION_NAME,'') FROM information_schema.COLUMNS WHERE TABLE_SCHEMA={sql_literal(APP_SCHEMA)} AND TABLE_NAME='like_base' ORDER BY ORDINAL_POSITION;").strip()
+            indexes = self.admin_query(reader, f"SELECT INDEX_NAME,NON_UNIQUE,SEQ_IN_INDEX,COLUMN_NAME,COALESCE(SUB_PART,0),COALESCE(COLLATION,''),INDEX_TYPE FROM information_schema.STATISTICS WHERE TABLE_SCHEMA={sql_literal(APP_SCHEMA)} AND TABLE_NAME='like_base' ORDER BY INDEX_NAME,SEQ_IN_INDEX;").strip()
+            foreign_keys = self.admin_query(reader, f"SELECT CONSTRAINT_NAME FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA={sql_literal(APP_SCHEMA)} AND TABLE_NAME='like_base' ORDER BY CONSTRAINT_NAME;").strip()
+            column_rows = []
+            for row in columns.splitlines():
+                fields = row.split("\t")
+                fields[2] = re.sub(r"^(tinyint|smallint|mediumint|int|integer|bigint)\(\d+\)", r"\1", fields[2])
+                column_rows.append("\t".join(fields))
+            return table, "\n".join(column_rows), indexes, foreign_keys
+
+        source_definition = definition(self.source)
+        target_definition = definition(self.target)
+        if source_definition != target_definition:
+            raise HarnessError(f"final source/target table definitions differ: {source_definition!r} != {target_definition!r}")
+        print(f"create_table_like_swap_crash_restart_converged checkpoint={drop_stop.file}:{drop_stop.position} schema_and_rows_match=true foreign_keys_not_copied=true")
 
     def run_create_table_crash_restart(self) -> None:
         assert self.source and self.target

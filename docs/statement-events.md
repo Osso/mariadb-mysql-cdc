@@ -156,7 +156,7 @@ Additional historical slices:
   target definition. Missing template tables, mismatched definitions, a different
   qualified schema, and a conflicting destination remain `translation_pending`.
   The native MariaDB 11.4/MySQL 8 scenario proves prepared-state crash/restart,
-  row replay, two-pair rename, drop, per-step checkpoints, and final row equality;
+  row replay, two-pair rename, drop, per-step checkpoints, and final schema/row equality;
   parser/evidence tests cover definition mismatch and schema rejection.
   Partitioned, TEMPORARY, and `CREATE TABLE ... SELECT` forms remain unsupported.
 
