@@ -132,6 +132,15 @@ pub struct ParsedCreateTableAst {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ParsedCreateTableLikeAst {
+    pub name: String,
+    pub source: String,
+    pub target_schema: Option<String>,
+    pub source_schema: Option<String>,
+    pub if_not_exists: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ParsedAddColumnAst {
     pub name: String,
     pub if_not_exists: bool,
@@ -266,6 +275,7 @@ pub struct DdlOperation {
     pub secondary_object: Option<String>,
     pub index_ast: Option<ParsedIndexAst>,
     pub create_table_ast: Option<ParsedCreateTableAst>,
+    pub create_table_like_ast: Option<ParsedCreateTableLikeAst>,
     pub alter_table_ast: Option<ParsedAlterTableAst>,
     pub table_operation_ast: Option<super::table_operations::TableOperation>,
 }

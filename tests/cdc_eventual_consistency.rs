@@ -156,6 +156,12 @@ fn real_create_table_crash_restart_harness_smoke() {
 
 #[test]
 #[ignore = "starts MariaDB 11.4 and MySQL 8 Docker containers"]
+fn real_create_table_like_swap_crash_restart() {
+    run_harness_scenario("create-table-like-swap-crash-restart");
+}
+
+#[test]
+#[ignore = "starts MariaDB 11.4 and MySQL 8 Docker containers"]
 fn real_reader_memory_create_pending_replay_promotes_and_replays_following_ddl() {
     run_harness_scenario("reader-memory-create-pending-replay");
 }

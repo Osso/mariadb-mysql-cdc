@@ -1,5 +1,7 @@
 use super::super::ddl_replay_journal::DdlFamily;
-use super::model::{DdlObjectKind, DdlOperation, ParsedIndexAst, ParsedIndexKeyPart};
+use super::model::{
+    DdlObjectKind, DdlOperation, ParsedCreateTableLikeAst, ParsedIndexAst, ParsedIndexKeyPart,
+};
 use super::tokenizer::{
     ddl_contains_comments, strip_leading_ordinary_ddl_comments, tokenize_ddl,
     tokenize_ddl_with_quoted_flags_mode,
@@ -8,6 +10,89 @@ use super::transform::{
     parse_fixture_create_table_with_mode, parse_production_alter_table_ast_with_mode,
 };
 use crate::live::query_charset_context::SourceSqlMode;
+
+pub fn parse_create_table_like(
+    sql: &str,
+    mode: SourceSqlMode,
+) -> Result<ParsedCreateTableLikeAst, String> {
+    let sql = strip_leading_ordinary_ddl_comments(sql)?;
+    if sql.contains("/*+") || sql.contains("/*!") || sql.contains("/*M!") {
+        return Err("active CREATE TABLE comment is unsupported".into());
+    }
+    let (tokens, quoted) = tokenize_ddl_with_quoted_flags_mode(
+        &sql,
+        mode.0.is_some_and(|bits| bits & (1 << 20) != 0),
+    )?;
+    let mut position = 0;
+    let keyword = |index: usize, expected: &str| {
+        tokens
+            .get(index)
+            .is_some_and(|token| token.eq_ignore_ascii_case(expected))
+    };
+    if !keyword(position, "CREATE") || !keyword(position + 1, "TABLE") {
+        return Err("expected CREATE TABLE".into());
+    }
+    position += 2;
+    let if_not_exists = keyword(position, "IF");
+    if if_not_exists {
+        if !keyword(position + 1, "NOT") || !keyword(position + 2, "EXISTS") {
+            return Err("malformed CREATE TABLE IF NOT EXISTS".into());
+        }
+        position += 3;
+    }
+    let parse_name = |tokens: &[String],
+                      quoted: &[bool],
+                      position: &mut usize|
+     -> Result<(Option<String>, String), String> {
+        let first = tokens
+            .get(*position)
+            .ok_or("CREATE TABLE LIKE identifier is missing")?;
+        if first == "." || first == ";" || first == "(" || first.eq_ignore_ascii_case("SELECT") {
+            return Err("invalid CREATE TABLE LIKE identifier".into());
+        }
+        if !quoted.get(*position).copied().unwrap_or(false)
+            && !first
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+        {
+            return Err("unquoted CREATE TABLE LIKE identifier is invalid".into());
+        }
+        let first = first.clone();
+        *position += 1;
+        if keyword(*position, ".") {
+            *position += 1;
+            let second = tokens
+                .get(*position)
+                .ok_or("qualified identifier is incomplete")?;
+            if second == "." || second == ";" || second == "(" || keyword(*position + 1, ".") {
+                return Err("invalid schema-qualified identifier".into());
+            }
+            *position += 1;
+            Ok((Some(first), second.clone()))
+        } else {
+            Ok((None, first))
+        }
+    };
+    let (target_schema, name) = parse_name(&tokens, &quoted, &mut position)?;
+    if !keyword(position, "LIKE") {
+        return Err("CREATE TABLE LIKE is required".into());
+    }
+    position += 1;
+    let (source_schema, source) = parse_name(&tokens, &quoted, &mut position)?;
+    if position < tokens.len() && keyword(position, ";") {
+        position += 1;
+    }
+    if position != tokens.len() {
+        return Err("CREATE TABLE LIKE cannot include SELECT, TEMPORARY, or extra clauses".into());
+    }
+    Ok(ParsedCreateTableLikeAst {
+        name,
+        source,
+        target_schema,
+        source_schema,
+        if_not_exists,
+    })
+}
 
 pub fn parse_simple_index_ddl(sql: &str) -> Result<ParsedIndexAst, String> {
     parse_index_ddl(sql, false)
@@ -371,6 +456,63 @@ fn require_token(tokens: &[String], index: usize, expected: &str) -> Result<(), 
     }
 }
 
+#[cfg(test)]
+mod create_table_like_tests {
+    use super::*;
+
+    #[test]
+    fn parses_bounded_create_table_like_forms() {
+        for (sql, name, source, guarded) in [
+            ("CREATE TABLE clone LIKE base", "clone", "base", false),
+            (
+                "/* ordinary */ CREATE TABLE IF NOT EXISTS `clone` LIKE `base`;",
+                "clone",
+                "base",
+                true,
+            ),
+            (
+                "CREATE TABLE app.clone LIKE app.base",
+                "clone",
+                "base",
+                false,
+            ),
+        ] {
+            let ast = parse_create_table_like(sql, SourceSqlMode(None)).unwrap();
+            assert_eq!(ast.name, name);
+            assert_eq!(ast.source, source);
+            assert_eq!(ast.if_not_exists, guarded);
+        }
+        let operation = parse_ddl_operation_with_mode(
+            "CREATE TABLE `globalcomix`.`clone` LIKE `globalcomix`.`base`",
+            SourceSqlMode(None),
+        )
+        .unwrap();
+        assert!(operation.create_table_like_ast.is_some());
+        assert!(super::super::canonical::supports_automatic_semantic_recovery(&operation));
+    }
+
+    #[test]
+    fn rejects_create_table_like_variants_outside_the_boundary() {
+        for sql in [
+            "CREATE TEMPORARY TABLE clone LIKE base",
+            "CREATE TABLE clone LIKE base SELECT * FROM base",
+            "CREATE TABLE clone SELECT * FROM base",
+            "CREATE TABLE clone LIKE base PARTITION BY HASH(id) PARTITIONS 2",
+        ] {
+            assert!(
+                parse_create_table_like(sql, SourceSqlMode(None)).is_err(),
+                "{sql}"
+            );
+        }
+        let qualified = parse_create_table_like(
+            "CREATE TABLE app.clone LIKE other.base",
+            SourceSqlMode(None),
+        )
+        .unwrap();
+        assert_eq!(qualified.source_schema.as_deref(), Some("other"));
+    }
+}
+
 fn strict_index_identifier(token: Option<&String>, kind: &str) -> Result<String, String> {
     let token = token.ok_or_else(|| format!("{kind} is missing"))?;
     if token.is_empty()
@@ -393,6 +535,19 @@ pub fn parse_ddl_operation_with_mode(
     sql: &str,
     mode: SourceSqlMode,
 ) -> Result<DdlOperation, String> {
+    if let Ok(ast) = parse_create_table_like(sql, mode) {
+        return Ok(DdlOperation {
+            family: DdlFamily::Table,
+            object_kind: DdlObjectKind::Table,
+            primary_object: ast.name.clone(),
+            secondary_object: Some(ast.source.clone()),
+            index_ast: None,
+            create_table_ast: None,
+            create_table_like_ast: Some(ast),
+            alter_table_ast: None,
+            table_operation_ast: None,
+        });
+    }
     let no_escapes = mode.0.is_some_and(|bits| bits & (1 << 20) != 0);
     let (tokens, _) = tokenize_ddl_with_quoted_flags_mode(sql, no_escapes)?;
     let keywords = tokens
@@ -415,6 +570,7 @@ pub fn parse_ddl_operation_with_mode(
         operation.index_ast = Some(parse_simple_index_ddl(sql)?);
     }
     if command == "CREATE" && operation.object_kind == DdlObjectKind::Table {
+        operation.create_table_like_ast = parse_create_table_like(sql, mode).ok();
         operation.create_table_ast = parse_fixture_create_table_with_mode(sql, mode).ok();
     }
     if command == "ALTER" && operation.object_kind == DdlObjectKind::Table {
@@ -451,6 +607,7 @@ fn parse_create_or_alter(
         secondary_object,
         index_ast: None,
         create_table_ast: None,
+        create_table_like_ast: None,
         alter_table_ast: None,
         table_operation_ast: None,
     })
@@ -510,6 +667,7 @@ fn parse_drop(tokens: &[String], keywords: &[String]) -> Result<DdlOperation, St
         secondary_object,
         index_ast: None,
         create_table_ast: None,
+        create_table_like_ast: None,
         alter_table_ast: None,
         table_operation_ast: None,
     })
@@ -550,6 +708,7 @@ fn parse_rename(sql: &str) -> Result<DdlOperation, String> {
         secondary_object: Some(to),
         index_ast: None,
         create_table_ast: None,
+        create_table_like_ast: None,
         alter_table_ast: None,
         table_operation_ast: Some(ast),
     })
@@ -568,6 +727,7 @@ fn parse_truncate(tokens: &[String], keywords: &[String]) -> Result<DdlOperation
         secondary_object: None,
         index_ast: None,
         create_table_ast: None,
+        create_table_like_ast: None,
         alter_table_ast: None,
         table_operation_ast: None,
     })

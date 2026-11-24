@@ -27,6 +27,15 @@ allowlist.
       generated MySQL SQL, transformation version, source coordinate, pre-state,
       expected post-state, and observed post-state.
 
+### CREATE TABLE LIKE contract
+
+| Feature | Required boundary | Proof state |
+|---|---|---|
+| Parsing and rendering | [x] Admit `CREATE TABLE [IF NOT EXISTS] new LIKE existing`, with unqualified or configured-schema-qualified identifiers, backticks, and ordinary leading comments. Render deterministic target `CREATE TABLE new LIKE existing`; do not pass source SQL through. | VERIFIED: bounded parser tests and deterministic translation. |
+| Definition safety | [x] Fence source and target template inventories at the event coordinate. Require matching table/column/index definitions, primary key, engine, and collation. Require the target template table; reject cross-schema qualifiers and a conflicting destination. An identical destination is a no-op only with `IF NOT EXISTS`. | VERIFIED: semantic evidence tests and native MariaDB 11.4/MySQL 8 crash/restart replay. |
+| Foreign keys | [x] Do not copy foreign keys. The resulting expected target state includes cloned columns and indexes, but no foreign keys. | VERIFIED: native MySQL 8 harness confirms the clone has no foreign keys. |
+| Exclusions | [x] Reject TEMPORARY, partitioned, and `CREATE TABLE ... SELECT` forms. No general CREATE grammar expansion is included. | VERIFIED: parser rejection tests; native MariaDB 11.4/MySQL 8 swap sequence passes. |
+
 ### Atomic multi-pair table rename contract
 
 The observed event contains two independent renames and an ordinary client

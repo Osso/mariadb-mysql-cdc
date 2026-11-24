@@ -1,8 +1,8 @@
 use super::super::ddl_replay_journal::DdlFamily;
 use super::model::{
     DdlObjectKind, DdlOperation, DdlSemanticEvidence, ParsedAddColumnAst, ParsedAlterClause,
-    ParsedAlterTableAst, ParsedColumnDefault, ParsedCreateTableAst, ParsedIndexAst,
-    ParsedIndexKeyPart, SemanticSchemaSnapshot,
+    ParsedAlterTableAst, ParsedColumnDefault, ParsedCreateTableAst, ParsedCreateTableLikeAst,
+    ParsedIndexAst, ParsedIndexKeyPart, SemanticSchemaSnapshot,
 };
 use serde_json::json;
 
@@ -30,6 +30,136 @@ pub fn build_fenced_create_table_evidence(
     }
     let defaults = explicit_defaults.as_ref().unwrap_or(defaults);
     build_resolved_create_table_evidence(operation, target, defaults)
+}
+
+pub(crate) fn build_create_table_like_evidence(
+    operation: &DdlOperation,
+    ast: &ParsedCreateTableLikeAst,
+    target: &SemanticSchemaSnapshot,
+    source: &SemanticSchemaSnapshot,
+    source_schema: &str,
+    target_schema: &str,
+) -> Result<DdlSemanticEvidence, String> {
+    if ast
+        .target_schema
+        .as_deref()
+        .is_some_and(|schema| schema != target_schema)
+        || ast
+            .source_schema
+            .as_deref()
+            .is_some_and(|schema| schema != source_schema)
+    {
+        return Err("CREATE TABLE LIKE cross-schema identifiers are unsupported".into());
+    }
+    let target_source = find_table(target, &ast.source)
+        .ok_or_else(|| format!("target source table `{}` is absent", ast.source))?;
+    if find_table(source, &ast.source).is_none()
+        || !like_definitions_match(source, &ast.source, target, &ast.source)
+    {
+        return Err(format!(
+            "source and target definitions differ for LIKE table `{}`",
+            ast.source,
+        ));
+    }
+    let pre_state = canonical_pre_state(operation, target)?;
+    let mut expected = target.clone();
+    if let Some(existing) = find_table(target, &ast.name) {
+        if !ast.if_not_exists
+            || !like_table_matches_existing(target, existing, target_source, &ast.name)
+        {
+            return Err(format!(
+                "target table `{}` exists with a different LIKE definition",
+                ast.name
+            ));
+        }
+        let state = canonical_table_structure_state(target, &ast.name)?;
+        return Ok(DdlSemanticEvidence {
+            transformation_version: super::transform::DDL_TRANSFORMATION_VERSION.into(),
+            generated_sql: None,
+            canonical_ast: serde_json::to_string(&json!({"kind":"create_table_like","table":ast.name,"source":ast.source,"if_not_exists":true,"foreign_keys_copied":false})).map_err(|error| error.to_string())?,
+            pre_state: state.clone(),
+            expected_post_state: state,
+        });
+    }
+    let mut cloned_table = target_source.clone();
+    cloned_table.name = ast.name.clone();
+    expected.inventory.tables.push(cloned_table);
+    for index in sorted_table_indexes(target, &ast.source) {
+        let mut cloned_index = (*index).clone();
+        cloned_index.table = ast.name.clone();
+        expected.inventory.indexes.push(cloned_index);
+    }
+    expected.table_runtime.remove(&ast.name);
+    let expected_post_state = canonical_table_structure_state(&expected, &ast.name)?;
+    let source_definition = canonical_table_structure_state(source, &ast.source)?;
+    let target_definition = canonical_table_structure_state(target, &ast.source)?;
+    Ok(DdlSemanticEvidence {
+        transformation_version: super::transform::DDL_TRANSFORMATION_VERSION.into(),
+        generated_sql: Some(format!("CREATE TABLE `{}` LIKE `{}`", ast.name.replace('`', "``"), ast.source.replace('`', "``"))),
+        canonical_ast: serde_json::to_string(&json!({"kind":"create_table_like","table":ast.name,"source":ast.source,"if_not_exists":ast.if_not_exists,"foreign_keys_copied":false,"source_definition":source_definition,"target_definition":target_definition})).map_err(|error| error.to_string())?,
+        pre_state,
+        expected_post_state,
+    })
+}
+
+fn like_definitions_match(
+    source: &SemanticSchemaSnapshot,
+    source_name: &str,
+    target: &SemanticSchemaSnapshot,
+    target_name: &str,
+) -> bool {
+    let (Some(source_table), Some(target_table)) = (
+        find_table(source, source_name),
+        find_table(target, target_name),
+    ) else {
+        return false;
+    };
+    source_table.engine == target_table.engine
+        && source_table.table_type == target_table.table_type
+        && crate::sync_schema::expected_target_table_fingerprint(source_table).ok()
+            == crate::sync_schema::observed_target_table_fingerprint(target_table).ok()
+        && sorted_table_indexes(source, source_name)
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>()
+            == sorted_table_indexes(target, target_name)
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>()
+}
+
+fn like_table_matches_existing(
+    snapshot: &SemanticSchemaSnapshot,
+    existing: &crate::inventory::TableInventory,
+    template: &crate::inventory::TableInventory,
+    name: &str,
+) -> bool {
+    existing.engine == template.engine
+        && existing.collation == template.collation
+        && existing.table_type == template.table_type
+        && existing.primary_key == template.primary_key
+        && existing.columns == template.columns
+        && sorted_table_indexes(snapshot, name)
+            .into_iter()
+            .map(|index| {
+                let mut item = index.clone();
+                item.table.clear();
+                item
+            })
+            .collect::<Vec<_>>()
+            == sorted_table_indexes(snapshot, &template.name)
+                .into_iter()
+                .map(|index| {
+                    let mut item = index.clone();
+                    item.table.clear();
+                    item
+                })
+                .collect::<Vec<_>>()
+        && !snapshot
+            .inventory
+            .foreign_keys
+            .iter()
+            .any(|key| key.table == name)
 }
 
 pub(crate) fn build_resolved_create_table_evidence(
@@ -2113,7 +2243,8 @@ pub fn supports_automatic_semantic_recovery(operation: &DdlOperation) -> bool {
         || (operation.family == DdlFamily::Index
             && operation.object_kind == DdlObjectKind::Index
             && operation.index_ast.is_some())
-        || (operation.family == DdlFamily::Table && operation.create_table_ast.is_some())
+        || (operation.family == DdlFamily::Table
+            && (operation.create_table_ast.is_some() || operation.create_table_like_ast.is_some()))
 }
 
 #[cfg(test)]

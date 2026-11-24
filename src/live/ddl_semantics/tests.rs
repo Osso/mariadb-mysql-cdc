@@ -38,6 +38,11 @@ fn assert_operation_cases(cases: &[(&str, DdlFamily, DdlObjectKind, &str, Option
                 secondary_object: secondary.map(str::to_string),
                 index_ast: parse_simple_index_ddl(sql).ok(),
                 create_table_ast: parse_fixture_create_table(sql).ok(),
+                create_table_like_ast: super::parser::parse_create_table_like(
+                    sql,
+                    SourceSqlMode(None)
+                )
+                .ok(),
                 alter_table_ast: parse_production_alter_table_ast(sql).ok(),
                 table_operation_ast: super::table_operations::parse(sql).ok(),
             },
@@ -239,6 +244,7 @@ fn parser_ignores_comments_and_preserves_quoted_identifier_contents() {
             secondary_object: None,
             index_ast: None,
             create_table_ast: None,
+            create_table_like_ast: None,
             alter_table_ast: None,
             table_operation_ast: None,
         }
@@ -1107,6 +1113,107 @@ fn rename_has_explicit_destination_postcondition() {
 }
 
 #[test]
+fn create_table_like_evidence_checks_template_and_destination_definitions() {
+    let operation =
+        parse_ddl_operation("CREATE TABLE clone LIKE accounts").expect("LIKE operation");
+    let target = semantic_snapshot(1, Some(2));
+    let evidence = canonical::build_create_table_like_evidence(
+        &operation,
+        operation.create_table_like_ast.as_ref().unwrap(),
+        &target,
+        &target,
+        "fixture_cdc",
+        "fixture_cdc",
+    )
+    .expect("matching template definitions");
+    assert!(
+        evidence
+            .generated_sql
+            .as_deref()
+            .unwrap()
+            .contains("LIKE `accounts`")
+    );
+    assert!(evidence.expected_post_state.contains("clone"));
+
+    let guarded = parse_ddl_operation("CREATE TABLE IF NOT EXISTS clone LIKE accounts")
+        .expect("guarded LIKE operation");
+    let mut identical = target.clone();
+    let mut cloned_table = identical.inventory.tables[0].clone();
+    cloned_table.name = "clone".into();
+    identical.inventory.tables.push(cloned_table);
+    let mut cloned_index = identical.inventory.indexes[0].clone();
+    cloned_index.table = "clone".into();
+    identical.inventory.indexes.push(cloned_index);
+    let no_op = canonical::build_create_table_like_evidence(
+        &guarded,
+        guarded.create_table_like_ast.as_ref().unwrap(),
+        &identical,
+        &target,
+        "fixture_cdc",
+        "fixture_cdc",
+    )
+    .expect("identical guarded destination");
+    assert_eq!(no_op.generated_sql, None);
+
+    let mut divergent_source = target.clone();
+    divergent_source.inventory.tables[0].columns[1].comment = "different".into();
+    assert!(
+        canonical::build_create_table_like_evidence(
+            &operation,
+            operation.create_table_like_ast.as_ref().unwrap(),
+            &target,
+            &divergent_source,
+            "fixture_cdc",
+            "fixture_cdc",
+        )
+        .is_err()
+    );
+    let mut missing_template = target.clone();
+    missing_template.inventory.tables.clear();
+    assert!(
+        canonical::build_create_table_like_evidence(
+            &operation,
+            operation.create_table_like_ast.as_ref().unwrap(),
+            &missing_template,
+            &target,
+            "fixture_cdc",
+            "fixture_cdc",
+        )
+        .is_err()
+    );
+    let mut conflicting_destination = target.clone();
+    let mut conflict = conflicting_destination.inventory.tables[0].clone();
+    conflict.name = "clone".into();
+    conflict.columns[1].comment = "different".into();
+    conflicting_destination.inventory.tables.push(conflict);
+    assert!(
+        canonical::build_create_table_like_evidence(
+            &guarded,
+            guarded.create_table_like_ast.as_ref().unwrap(),
+            &conflicting_destination,
+            &target,
+            "fixture_cdc",
+            "fixture_cdc",
+        )
+        .is_err()
+    );
+
+    let qualified =
+        parse_ddl_operation("CREATE TABLE other.clone LIKE accounts").expect("qualified name");
+    assert!(
+        canonical::build_create_table_like_evidence(
+            &qualified,
+            qualified.create_table_like_ast.as_ref().unwrap(),
+            &target,
+            &target,
+            "fixture_cdc",
+            "fixture_cdc",
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn assistant_reply_reports_create_requires_exact_source_target_structure() {
     let operation = DdlOperation {
         family: DdlFamily::Table,
@@ -1115,6 +1222,7 @@ fn assistant_reply_reports_create_requires_exact_source_target_structure() {
         secondary_object: None,
         index_ast: None,
         create_table_ast: None,
+        create_table_like_ast: None,
         alter_table_ast: None,
         table_operation_ast: None,
     };
@@ -1346,6 +1454,7 @@ fn source_only_release_move_procedure_create_requires_target_absence() {
         secondary_object: None,
         index_ast: None,
         create_table_ast: None,
+        create_table_like_ast: None,
         alter_table_ast: None,
         table_operation_ast: None,
     };

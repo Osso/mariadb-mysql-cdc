@@ -244,7 +244,9 @@ where
     };
     let create_table_requires_evidence_sql =
         super::super::ddl_semantics::parse_ddl_operation_with_mode(&ddl_event.raw_sql, mode)
-            .is_ok_and(|operation| operation.create_table_ast.is_some());
+            .is_ok_and(|operation| {
+                operation.create_table_ast.is_some() || operation.create_table_like_ast.is_some()
+            });
     let (transformation, mut evidence) = if create_table_requires_evidence_sql {
         let evidence =
             capture_automatic_ddl_evidence(semantic_inventory, journal, ddl_event, event)?;
@@ -807,7 +809,21 @@ pub(super) fn automatically_handled_ddl_event_with_source_only_support<'a>(
         || (crate::statement::is_automatically_handled_schema_change(&query.sql_statement)
             && source_mode
                 .is_some_and(|mode| supports_automatic_ddl_operation(&query.sql_statement, mode)));
+    let same_schema_create_like = source_mode.is_some_and(|mode| {
+        super::super::ddl_semantics::parse_create_table_like(&query.sql_statement, mode).is_ok_and(
+            |ast| {
+                ast.target_schema
+                    .as_deref()
+                    .is_none_or(|schema| schema == query.database_name)
+                    && ast
+                        .source_schema
+                        .as_deref()
+                        .is_none_or(|schema| schema == query.database_name)
+            },
+        )
+    });
     let contains_disallowed_qualification = !supports_source_only_procedure
+        && !same_schema_create_like
         && source_mode
             .and_then(|mode| mode.no_backslash_escapes().ok())
             .map_or_else(
@@ -839,6 +855,7 @@ fn supports_ddl_transformation(
     supports_assistant_reply_reports_create(source_sql)
         || super::super::ddl_semantics::parse_fixture_create_table_with_mode(source_sql, mode)
             .is_ok()
+        || super::super::ddl_semantics::parse_create_table_like(source_sql, mode).is_ok()
         || super::super::ddl_semantics::supports_production_alter_table_with_mode(source_sql, mode)
         || supports_source_only_procedure
         || supports_drop_procedure(source_sql)

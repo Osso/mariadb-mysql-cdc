@@ -31,7 +31,8 @@ use parser::parse_modeled_index_ddl;
 #[cfg(test)]
 pub(super) use parser::parse_simple_index_ddl;
 pub use parser::{
-    parse_ddl_operation, parse_ddl_operation_with_mode, supports_automatic_index_ddl,
+    parse_create_table_like, parse_ddl_operation, parse_ddl_operation_with_mode,
+    supports_automatic_index_ddl,
 };
 #[cfg(test)]
 pub(super) use tokenizer::tokenize_ddl;
@@ -307,6 +308,16 @@ fn translate_create_or_routine_ddl(
     sql: &str,
     target_objects: &BTreeSet<String>,
 ) -> Option<Result<DdlTransformation, String>> {
+    if let Ok(ast) = parser::parse_create_table_like(sql, SourceSqlMode(None)) {
+        return Some(Ok(DdlTransformation {
+            version: transform::DDL_TRANSFORMATION_VERSION,
+            target_sql: Some(format!(
+                "CREATE TABLE {} LIKE {}",
+                quote_ddl_identifier(&ast.name),
+                quote_ddl_identifier(&ast.source),
+            )),
+        }));
+    }
     if supports_assistant_reply_reports_create(sql) {
         return Some(transform_assistant_reply_reports_create(sql));
     }
@@ -321,6 +332,10 @@ fn translate_create_or_routine_ddl(
     }
     supports_drop_trigger_if_exists(sql)
         .then(|| transform_drop_trigger_if_exists(sql, target_objects))
+}
+
+fn quote_ddl_identifier(name: &str) -> String {
+    format!("`{}`", name.replace('`', "``"))
 }
 
 fn translate_alter_ddl(
@@ -353,6 +368,7 @@ fn parse_semantic_operation_with_mode(
             secondary_object: None,
             index_ast: None,
             create_table_ast: None,
+            create_table_like_ast: None,
             alter_table_ast: None,
             table_operation_ast: None,
         });
@@ -365,6 +381,7 @@ fn parse_semantic_operation_with_mode(
             secondary_object: None,
             index_ast: None,
             create_table_ast: None,
+            create_table_like_ast: None,
             alter_table_ast: None,
             table_operation_ast: None,
         });
@@ -399,6 +416,16 @@ fn capture_early_evidence(
 ) -> Option<Result<DdlSemanticEvidence, String>> {
     if let Some(evidence) = capture_specialized_evidence(inventory, sql, operation, target_before) {
         return Some(evidence);
+    }
+    if let Some(ast) = operation.create_table_like_ast.as_ref() {
+        return Some(capture_create_table_like_evidence(
+            inventory,
+            operation,
+            ast,
+            target_before,
+            source_file,
+            event_end_position,
+        ));
     }
     operation.create_table_ast.as_ref()?;
     Some(capture_fenced_create_table_evidence(
@@ -960,6 +987,37 @@ fn capture_source_only_procedure_create_evidence(
     canonical::build_source_only_procedure_create_evidence(operation, target_before)
 }
 
+fn capture_create_table_like_evidence(
+    inventory: &LiveDdlSemanticInventory,
+    operation: &DdlOperation,
+    ast: &model::ParsedCreateTableLikeAst,
+    target_before: &SemanticSchemaSnapshot,
+    source_file: &str,
+    event_end_position: u64,
+) -> Result<DdlSemanticEvidence, String> {
+    let before = inventory
+        .source
+        .read_source_master_coordinate()
+        .map_err(|error| format!("read source coordinate before CREATE LIKE inventory: {error}"))?;
+    let source =
+        LiveDdlSemanticInventory::snapshot(&inventory.source, &inventory.source_schema, operation)?;
+    let after = inventory
+        .source
+        .read_source_master_coordinate()
+        .map_err(|error| format!("read source coordinate after CREATE LIKE inventory: {error}"))?;
+    validate_source_snapshot_coordinate(source_file, event_end_position, &before, &after)?;
+    let target_after = inventory.target_snapshot(operation)?;
+    validate_target_snapshot_consistency(target_before, &target_after)?;
+    canonical::build_create_table_like_evidence(
+        operation,
+        ast,
+        target_before,
+        &source,
+        &inventory.source_schema,
+        &inventory.target_schema,
+    )
+}
+
 fn capture_fenced_create_table_evidence(
     inventory: &LiveDdlSemanticInventory,
     operation: &DdlOperation,
@@ -1039,6 +1097,9 @@ fn capture_source_evidence(
 }
 
 fn affected_tables(operation: &DdlOperation) -> Vec<&str> {
+    if let Some(ast) = &operation.create_table_like_ast {
+        return vec![operation.primary_object.as_str(), ast.source.as_str()];
+    }
     match operation.family {
         DdlFamily::Rename => {
             let Some(table_operations::TableOperation::Rename { pairs }) =

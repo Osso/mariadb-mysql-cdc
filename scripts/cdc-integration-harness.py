@@ -97,6 +97,7 @@ SCENARIOS = (
     ScenarioSpec("table-lifecycle-pending-replay", True),
     ScenarioSpec("atomic-multi-table-rename", True),
     ScenarioSpec("create-table-crash-restart", True),
+    ScenarioSpec("create-table-like-swap-crash-restart", True),
     ScenarioSpec("create-facets-historical-crash-restart", True),
     ScenarioSpec("storefront-create-pending-replay", True),
     ScenarioSpec("spotlight-create-pending-replay", True),
@@ -8415,6 +8416,63 @@ DELIMITER ;
             "historical_create_restart_ok source_width=128 event_width=80 final_width=128"
         )
 
+    def run_create_table_like_swap_crash_restart(self) -> None:
+        assert self.source and self.target
+        self.admin_sql(self.source, f"CREATE TABLE {APP_SCHEMA}.like_parent (id BIGINT NOT NULL PRIMARY KEY) ENGINE=InnoDB")
+        self.admin_sql(self.source, f"CREATE TABLE {APP_SCHEMA}.like_base (id BIGINT NOT NULL PRIMARY KEY, label VARCHAR(40) NOT NULL, KEY by_label (label), CONSTRAINT fk_like_parent FOREIGN KEY (id) REFERENCES like_parent(id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci")
+        self.admin_sql(self.target, f"CREATE TABLE {APP_SCHEMA}.like_parent (id BIGINT NOT NULL PRIMARY KEY) ENGINE=InnoDB")
+        self.admin_sql(self.target, f"CREATE TABLE {APP_SCHEMA}.like_base (id BIGINT NOT NULL PRIMARY KEY, label VARCHAR(40) NOT NULL, KEY by_label (label), CONSTRAINT fk_like_parent FOREIGN KEY (id) REFERENCES like_parent(id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci")
+        self.admin_sql(self.source, f"INSERT INTO {APP_SCHEMA}.like_parent VALUES (1),(2); INSERT INTO {APP_SCHEMA}.like_base VALUES (1,'old');")
+        self.admin_sql(self.target, f"INSERT INTO {APP_SCHEMA}.like_parent VALUES (1),(2); INSERT INTO {APP_SCHEMA}.like_base VALUES (1,'old');")
+        start = self.coordinate()
+        self.write_checkpoint(start)
+
+        self.admin_sql(self.source, f"CREATE TABLE {APP_SCHEMA}.like_new LIKE {APP_SCHEMA}.like_base;")
+        create_stop = self.coordinate()
+        crashed = self.run_stream(start, create_stop, integration_failpoint="post-ddl-pre-applied", max_reconnects=1)
+        if crashed.returncode == 0 or "cdc_integration_failpoint" not in f"{crashed.stdout} {crashed.stderr}":
+            raise HarnessError("CREATE TABLE LIKE did not stop after target DDL")
+        crash_checkpoint = self.checkpoint()
+        if (crash_checkpoint.get("source_file"), int(crash_checkpoint.get("source_position", 0))) != (start.file, start.position):
+            raise HarnessError(f"CREATE TABLE LIKE crash advanced the checkpoint: {crash_checkpoint}")
+        restarted = self.run_stream(start, create_stop)
+        require_success(restarted, "CREATE TABLE LIKE prepared-state restart")
+        checkpoint = self.checkpoint()
+        if (checkpoint.get("source_file"), int(checkpoint.get("source_position", 0))) != (create_stop.file, create_stop.position):
+            raise HarnessError(f"CREATE TABLE LIKE restart did not checkpoint event end: {checkpoint}")
+        fk_count = self.admin_query(self.target, f"SELECT COUNT(*) FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA={sql_literal(APP_SCHEMA)} AND TABLE_NAME='like_new';").strip()
+        if fk_count != "0":
+            raise HarnessError(f"CREATE TABLE LIKE copied foreign keys: {fk_count}")
+
+        self.admin_sql(self.source, f"INSERT INTO {APP_SCHEMA}.like_new SELECT 2, 'new';")
+        insert_stop = self.coordinate()
+        insert_result = self.run_stream(create_stop, insert_stop)
+        require_success(insert_result, "CREATE TABLE LIKE row replay")
+        if (self.checkpoint().get("source_file"), int(self.checkpoint().get("source_position", 0))) != (insert_stop.file, insert_stop.position):
+            raise HarnessError("row replay did not advance its checkpoint")
+
+        self.admin_sql(self.source, f"RENAME TABLE like_base TO like_old, like_new TO like_base;")
+        rename_stop = self.coordinate()
+        rename_result = self.run_stream(insert_stop, rename_stop)
+        require_success(rename_result, "CREATE TABLE LIKE swap rename")
+        if (self.checkpoint().get("source_file"), int(self.checkpoint().get("source_position", 0))) != (rename_stop.file, rename_stop.position):
+            raise HarnessError("two-pair rename did not advance its checkpoint")
+
+        self.admin_sql(self.source, "DROP TABLE like_old;")
+        drop_stop = self.coordinate()
+        drop_result = self.run_stream(rename_stop, drop_stop)
+        require_success(drop_result, "CREATE TABLE LIKE old-table drop")
+        if (self.checkpoint().get("source_file"), int(self.checkpoint().get("source_position", 0))) != (drop_stop.file, drop_stop.position):
+            raise HarnessError("DROP TABLE did not advance its checkpoint")
+        for reader, role in ((self.source, "source"), (self.target, "target")):
+            rows = self.admin_query(reader, f"SELECT id,label FROM {APP_SCHEMA}.like_base ORDER BY id;").strip()
+            if rows != "2\tnew":
+                raise HarnessError(f"final {role} table differs after swap: {rows!r}")
+            old_count = self.admin_query(reader, f"SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA={sql_literal(APP_SCHEMA)} AND TABLE_NAME='like_old';").strip()
+            if old_count != "0":
+                raise HarnessError(f"final {role} old table remains")
+        print(f"create_table_like_swap_crash_restart_converged checkpoint={drop_stop.file}:{drop_stop.position} foreign_keys_not_copied=true")
+
     def run_create_table_crash_restart(self) -> None:
         assert self.source and self.target
         self.admin_sql(
@@ -12480,6 +12538,8 @@ DELIMITER ;
             self.run_commented_drop_column_pending_replay(present=False)
         elif scenario == "create-table-crash-restart":
             self.run_create_table_crash_restart()
+        elif scenario == "create-table-like-swap-crash-restart":
+            self.run_create_table_like_swap_crash_restart()
         elif scenario == "bootstrap-contract":
             self.run_bootstrap_contract()
         elif scenario == "insert-duplicate-idempotent":

@@ -145,7 +145,20 @@ Additional historical slices:
   TRIGGER`, while an absent target persists `generated_sql = NULL` as a proven
   no-op and follows the normal journal/checkpoint sequence. Qualified, quoted,
   interior or active-commented, differently named, extra-token, and other trigger
-  forms remain unsupported.
+  forms remain unsupported; and
+- `CREATE TABLE [IF NOT EXISTS] <new> LIKE <existing>` with unqualified or
+  same-schema-qualified identifiers, including backtick-quoted names and ordinary
+  leading comments. Runtime requires the source and target template table
+  definitions to agree on columns, indexes, primary key, engine, and collation;
+  target `CREATE TABLE ... LIKE ...` copies the target's definition. Foreign keys
+  are intentionally not copied, matching MariaDB and MySQL LIKE behavior. An
+  existing destination is a no-op only with `IF NOT EXISTS` and an identical
+  target definition. Missing template tables, mismatched definitions, a different
+  qualified schema, and a conflicting destination remain `translation_pending`.
+  The native MariaDB 11.4/MySQL 8 scenario proves prepared-state crash/restart,
+  row replay, two-pair rename, drop, per-step checkpoints, and final row equality;
+  parser/evidence tests cover definition mismatch and schema rejection.
+  Partitioned, TEMPORARY, and `CREATE TABLE ... SELECT` forms remain unsupported.
 
 Supported standalone index, procedure DROP, and trigger DROP forms accept inert
 ordinary leading `--`, `#`, and `/* ... */` comments without changing their
