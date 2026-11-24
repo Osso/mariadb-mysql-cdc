@@ -1134,6 +1134,30 @@ fn create_table_like_evidence_checks_template_and_destination_definitions() {
             .contains("LIKE `accounts`")
     );
     assert!(evidence.expected_post_state.contains("clone"));
+    let mut source_with_foreign_key = target.clone();
+    source_with_foreign_key
+        .inventory
+        .foreign_keys
+        .push(ForeignKeyInventory {
+            table: "accounts".into(),
+            name: "fk_accounts_parent".into(),
+            columns: vec!["id".into()],
+            referenced_schema: "fixture_cdc".into(),
+            referenced_table: "parents".into(),
+            referenced_columns: vec!["id".into()],
+        });
+    let differing_foreign_keys = canonical::build_create_table_like_evidence(
+        &operation,
+        operation.create_table_like_ast.as_ref().unwrap(),
+        &target,
+        &source_with_foreign_key,
+        "fixture_cdc",
+        "fixture_cdc",
+    )
+    .expect("foreign-key differences do not affect LIKE definitions");
+    let post_state: serde_json::Value =
+        serde_json::from_str(&differing_foreign_keys.expected_post_state).unwrap();
+    assert!(post_state["foreign_keys"].as_array().unwrap().is_empty());
 
     let guarded = parse_ddl_operation("CREATE TABLE IF NOT EXISTS clone LIKE accounts")
         .expect("guarded LIKE operation");
