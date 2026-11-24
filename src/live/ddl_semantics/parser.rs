@@ -16,7 +16,7 @@ pub fn parse_create_table_like(
     mode: SourceSqlMode,
 ) -> Result<ParsedCreateTableLikeAst, String> {
     let sql = strip_leading_ordinary_ddl_comments(sql)?;
-    reject_active_create_comment(&sql)?;
+    reject_active_create_comment(sql)?;
     let no_backslash_escapes = mode.0.is_some_and(|bits| bits & (1 << 20) != 0);
     let (tokens, quoted) = tokenize_ddl_with_quoted_flags_mode(sql, no_backslash_escapes)?;
     CreateTableLikeParser {
@@ -519,6 +519,10 @@ pub fn parse_ddl_operation_with_mode(
     if let Some(operation) = create_table_like_operation(sql, mode) {
         return Ok(operation);
     }
+    parse_other_ddl_operation(sql, mode)
+}
+
+fn parse_other_ddl_operation(sql: &str, mode: SourceSqlMode) -> Result<DdlOperation, String> {
     let no_escapes = mode.0.is_some_and(|bits| bits & (1 << 20) != 0);
     let (tokens, _) = tokenize_ddl_with_quoted_flags_mode(sql, no_escapes)?;
     let keywords = tokens
