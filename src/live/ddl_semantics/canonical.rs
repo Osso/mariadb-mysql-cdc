@@ -40,18 +40,8 @@ pub(crate) fn build_create_table_like_evidence(
     source_schema: &str,
     target_schema: &str,
 ) -> Result<DdlSemanticEvidence, String> {
-    if ast
-        .target_schema
-        .as_deref()
-        .is_some_and(|schema| schema != target_schema)
-        || ast
-            .source_schema
-            .as_deref()
-            .is_some_and(|schema| schema != source_schema)
-    {
-        return Err("CREATE TABLE LIKE cross-schema identifiers are unsupported".into());
-    }
-    let target_source = find_table(target, &ast.source)
+    validate_create_like_schema(ast, source_schema, target_schema)?;
+    let template = find_table(target, &ast.source)
         .ok_or_else(|| format!("target source table `{}` is absent", ast.source))?;
     if find_table(source, &ast.source).is_none()
         || !like_definitions_match(source, &ast.source, target, &ast.source)
@@ -61,45 +51,95 @@ pub(crate) fn build_create_table_like_evidence(
             ast.source,
         ));
     }
-    let pre_state = canonical_pre_state(operation, target)?;
-    let mut expected = target.clone();
     if let Some(existing) = find_table(target, &ast.name) {
-        if !ast.if_not_exists
-            || !like_table_matches_existing(target, existing, target_source, &ast.name)
-        {
-            return Err(format!(
-                "target table `{}` exists with a different LIKE definition",
-                ast.name
-            ));
-        }
-        let state = canonical_table_structure_state(target, &ast.name)?;
-        return Ok(DdlSemanticEvidence {
-            transformation_version: super::transform::DDL_TRANSFORMATION_VERSION.into(),
-            generated_sql: None,
-            canonical_ast: serde_json::to_string(&json!({"kind":"create_table_like","table":ast.name,"source":ast.source,"if_not_exists":true,"foreign_keys_copied":false})).map_err(|error| error.to_string())?,
-            pre_state: state.clone(),
-            expected_post_state: state,
-        });
+        return build_create_like_noop(ast, target, template, existing);
     }
-    let mut cloned_table = target_source.clone();
-    cloned_table.name = ast.name.clone();
-    expected.inventory.tables.push(cloned_table);
-    for index in sorted_table_indexes(target, &ast.source) {
-        let mut cloned_index = (*index).clone();
-        cloned_index.table = ast.name.clone();
-        expected.inventory.indexes.push(cloned_index);
-    }
-    expected.table_runtime.remove(&ast.name);
-    let expected_post_state = canonical_table_structure_state(&expected, &ast.name)?;
-    let source_definition = canonical_table_structure_state(source, &ast.source)?;
-    let target_definition = canonical_table_structure_state(target, &ast.source)?;
+    let expected_post_state = cloned_like_post_state(target, template, &ast.name)?;
+    let canonical_ast = create_like_canonical_ast(ast, source, target)?;
     Ok(DdlSemanticEvidence {
         transformation_version: super::transform::DDL_TRANSFORMATION_VERSION.into(),
-        generated_sql: Some(format!("CREATE TABLE `{}` LIKE `{}`", ast.name.replace('`', "``"), ast.source.replace('`', "``"))),
-        canonical_ast: serde_json::to_string(&json!({"kind":"create_table_like","table":ast.name,"source":ast.source,"if_not_exists":ast.if_not_exists,"foreign_keys_copied":false,"source_definition":source_definition,"target_definition":target_definition})).map_err(|error| error.to_string())?,
-        pre_state,
+        generated_sql: Some(render_create_table_like(ast)),
+        canonical_ast,
+        pre_state: canonical_pre_state(operation, target)?,
         expected_post_state,
     })
+}
+
+fn validate_create_like_schema(
+    ast: &ParsedCreateTableLikeAst,
+    source_schema: &str,
+    target_schema: &str,
+) -> Result<(), String> {
+    let target_matches = ast
+        .target_schema
+        .as_deref()
+        .is_none_or(|schema| schema == target_schema);
+    let source_matches = ast
+        .source_schema
+        .as_deref()
+        .is_none_or(|schema| schema == source_schema);
+    if target_matches && source_matches {
+        return Ok(());
+    }
+    Err("CREATE TABLE LIKE cross-schema identifiers are unsupported".into())
+}
+
+fn build_create_like_noop(
+    ast: &ParsedCreateTableLikeAst,
+    target: &SemanticSchemaSnapshot,
+    template: &crate::inventory::TableInventory,
+    existing: &crate::inventory::TableInventory,
+) -> Result<DdlSemanticEvidence, String> {
+    if !ast.if_not_exists || !like_table_matches_existing(target, existing, template, &ast.name) {
+        return Err(format!(
+            "target table `{}` exists with a different LIKE definition",
+            ast.name
+        ));
+    }
+    let state = canonical_table_structure_state(target, &ast.name)?;
+    Ok(DdlSemanticEvidence {
+        transformation_version: super::transform::DDL_TRANSFORMATION_VERSION.into(),
+        generated_sql: None,
+        canonical_ast: serde_json::to_string(&json!({"kind":"create_table_like","table":ast.name,"source":ast.source,"if_not_exists":true,"foreign_keys_copied":false})).map_err(|error| error.to_string())?,
+        pre_state: state.clone(),
+        expected_post_state: state,
+    })
+}
+
+fn cloned_like_post_state(
+    target: &SemanticSchemaSnapshot,
+    template: &crate::inventory::TableInventory,
+    destination: &str,
+) -> Result<String, String> {
+    let mut expected = target.clone();
+    let mut table = template.clone();
+    table.name = destination.into();
+    expected.inventory.tables.push(table);
+    for index in sorted_table_indexes(target, &template.name) {
+        let mut copied = (*index).clone();
+        copied.table = destination.into();
+        expected.inventory.indexes.push(copied);
+    }
+    expected.table_runtime.remove(destination);
+    canonical_table_structure_state(&expected, destination)
+}
+
+fn create_like_canonical_ast(
+    ast: &ParsedCreateTableLikeAst,
+    source: &SemanticSchemaSnapshot,
+    target: &SemanticSchemaSnapshot,
+) -> Result<String, String> {
+    let source_definition = canonical_table_structure_state(source, &ast.source)?;
+    let target_definition = canonical_table_structure_state(target, &ast.source)?;
+    serde_json::to_string(&json!({"kind":"create_table_like","table":ast.name,"source":ast.source,"if_not_exists":ast.if_not_exists,"foreign_keys_copied":false,"source_definition":source_definition,"target_definition":target_definition})).map_err(|error| error.to_string())
+}
+
+fn render_create_table_like(ast: &ParsedCreateTableLikeAst) -> String {
+    format!(
+        "CREATE TABLE `{}` LIKE `{}`",
+        ast.name.replace('`', "``"),
+        ast.source.replace('`', "``"),
+    )
 }
 
 fn like_definitions_match(

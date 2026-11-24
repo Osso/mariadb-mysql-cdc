@@ -16,80 +16,120 @@ pub fn parse_create_table_like(
     mode: SourceSqlMode,
 ) -> Result<ParsedCreateTableLikeAst, String> {
     let sql = strip_leading_ordinary_ddl_comments(sql)?;
-    if sql.contains("/*+") || sql.contains("/*!") || sql.contains("/*M!") {
+    reject_active_create_comment(&sql)?;
+    let no_backslash_escapes = mode.0.is_some_and(|bits| bits & (1 << 20) != 0);
+    let (tokens, quoted) = tokenize_ddl_with_quoted_flags_mode(sql, no_backslash_escapes)?;
+    CreateTableLikeParser {
+        tokens,
+        quoted,
+        position: 0,
+    }
+    .parse()
+}
+
+fn reject_active_create_comment(sql: &str) -> Result<(), String> {
+    if ["/*+", "/*!", "/*M!"]
+        .iter()
+        .any(|marker| sql.contains(marker))
+    {
         return Err("active CREATE TABLE comment is unsupported".into());
     }
-    let (tokens, quoted) =
-        tokenize_ddl_with_quoted_flags_mode(sql, mode.0.is_some_and(|bits| bits & (1 << 20) != 0))?;
-    let mut position = 0;
-    let keyword = |index: usize, expected: &str| {
-        tokens
-            .get(index)
-            .is_some_and(|token| token.eq_ignore_ascii_case(expected))
-    };
-    if !keyword(position, "CREATE") || !keyword(position + 1, "TABLE") {
-        return Err("expected CREATE TABLE".into());
+    Ok(())
+}
+
+struct CreateTableLikeParser {
+    tokens: Vec<String>,
+    quoted: Vec<bool>,
+    position: usize,
+}
+
+impl CreateTableLikeParser {
+    fn parse(mut self) -> Result<ParsedCreateTableLikeAst, String> {
+        let if_not_exists = self.parse_header()?;
+        let (target_schema, name) = self.parse_name()?;
+        self.expect_keyword("LIKE", "CREATE TABLE LIKE is required")?;
+        let (source_schema, source) = self.parse_name()?;
+        self.finish()?;
+        Ok(ParsedCreateTableLikeAst {
+            name,
+            source,
+            target_schema,
+            source_schema,
+            if_not_exists,
+        })
     }
-    position += 2;
-    let if_not_exists = keyword(position, "IF");
-    if if_not_exists {
-        if !keyword(position + 1, "NOT") || !keyword(position + 2, "EXISTS") {
-            return Err("malformed CREATE TABLE IF NOT EXISTS".into());
+
+    fn parse_header(&mut self) -> Result<bool, String> {
+        self.expect_keyword("CREATE", "expected CREATE TABLE")?;
+        self.expect_keyword("TABLE", "expected CREATE TABLE")?;
+        if !self.is_keyword("IF") {
+            return Ok(false);
         }
-        position += 3;
+        self.position += 1;
+        self.expect_keyword("NOT", "malformed CREATE TABLE IF NOT EXISTS")?;
+        self.expect_keyword("EXISTS", "malformed CREATE TABLE IF NOT EXISTS")?;
+        Ok(true)
     }
-    let parse_name = |tokens: &[String],
-                      quoted: &[bool],
-                      position: &mut usize|
-     -> Result<(Option<String>, String), String> {
-        let first = tokens
-            .get(*position)
+
+    fn parse_name(&mut self) -> Result<(Option<String>, String), String> {
+        let first = self.parse_identifier()?;
+        if !self.is_keyword(".") {
+            return Ok((None, first));
+        }
+        self.position += 1;
+        let second = self.parse_identifier()?;
+        if self.is_keyword(".") {
+            return Err("three-part CREATE TABLE LIKE identifiers are unsupported".into());
+        }
+        Ok((Some(first), second))
+    }
+
+    fn parse_identifier(&mut self) -> Result<String, String> {
+        let index = self.position;
+        let token = self
+            .tokens
+            .get(index)
             .ok_or("CREATE TABLE LIKE identifier is missing")?;
-        if first == "." || first == ";" || first == "(" || first.eq_ignore_ascii_case("SELECT") {
+        let quoted = self.quoted.get(index).copied().unwrap_or(false);
+        if matches!(token.as_str(), "." | ";" | "(")
+            || (!quoted && token.eq_ignore_ascii_case("SELECT"))
+        {
             return Err("invalid CREATE TABLE LIKE identifier".into());
         }
-        if !quoted.get(*position).copied().unwrap_or(false)
-            && !first
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+        if !quoted
+            && !token.chars().all(|character| {
+                character.is_ascii_alphanumeric() || character == '_' || character == '$'
+            })
         {
             return Err("unquoted CREATE TABLE LIKE identifier is invalid".into());
         }
-        let first = first.clone();
-        *position += 1;
-        if keyword(*position, ".") {
-            *position += 1;
-            let second = tokens
-                .get(*position)
-                .ok_or("qualified identifier is incomplete")?;
-            if second == "." || second == ";" || second == "(" || keyword(*position + 1, ".") {
-                return Err("invalid schema-qualified identifier".into());
-            }
-            *position += 1;
-            Ok((Some(first), second.clone()))
-        } else {
-            Ok((None, first))
+        self.position += 1;
+        Ok(token.clone())
+    }
+
+    fn finish(&mut self) -> Result<(), String> {
+        if self.is_keyword(";") {
+            self.position += 1;
         }
-    };
-    let (target_schema, name) = parse_name(&tokens, &quoted, &mut position)?;
-    if !keyword(position, "LIKE") {
-        return Err("CREATE TABLE LIKE is required".into());
+        if self.position == self.tokens.len() {
+            return Ok(());
+        }
+        Err("CREATE TABLE LIKE cannot include SELECT, TEMPORARY, or extra clauses".into())
     }
-    position += 1;
-    let (source_schema, source) = parse_name(&tokens, &quoted, &mut position)?;
-    if position < tokens.len() && keyword(position, ";") {
-        position += 1;
+
+    fn expect_keyword(&mut self, keyword: &str, error: &str) -> Result<(), String> {
+        if !self.is_keyword(keyword) {
+            return Err(error.into());
+        }
+        self.position += 1;
+        Ok(())
     }
-    if position != tokens.len() {
-        return Err("CREATE TABLE LIKE cannot include SELECT, TEMPORARY, or extra clauses".into());
+
+    fn is_keyword(&self, keyword: &str) -> bool {
+        self.tokens
+            .get(self.position)
+            .is_some_and(|token| token.eq_ignore_ascii_case(keyword))
     }
-    Ok(ParsedCreateTableLikeAst {
-        name,
-        source,
-        target_schema,
-        source_schema,
-        if_not_exists,
-    })
 }
 
 pub fn parse_simple_index_ddl(sql: &str) -> Result<ParsedIndexAst, String> {
@@ -476,18 +516,8 @@ pub fn parse_ddl_operation_with_mode(
     sql: &str,
     mode: SourceSqlMode,
 ) -> Result<DdlOperation, String> {
-    if let Ok(ast) = parse_create_table_like(sql, mode) {
-        return Ok(DdlOperation {
-            family: DdlFamily::Table,
-            object_kind: DdlObjectKind::Table,
-            primary_object: ast.name.clone(),
-            secondary_object: Some(ast.source.clone()),
-            index_ast: None,
-            create_table_ast: None,
-            create_table_like_ast: Some(ast),
-            alter_table_ast: None,
-            table_operation_ast: None,
-        });
+    if let Some(operation) = create_table_like_operation(sql, mode) {
+        return Ok(operation);
     }
     let no_escapes = mode.0.is_some_and(|bits| bits & (1 << 20) != 0);
     let (tokens, _) = tokenize_ddl_with_quoted_flags_mode(sql, no_escapes)?;
@@ -511,7 +541,6 @@ pub fn parse_ddl_operation_with_mode(
         operation.index_ast = Some(parse_simple_index_ddl(sql)?);
     }
     if command == "CREATE" && operation.object_kind == DdlObjectKind::Table {
-        operation.create_table_like_ast = parse_create_table_like(sql, mode).ok();
         operation.create_table_ast = parse_fixture_create_table_with_mode(sql, mode).ok();
     }
     if command == "ALTER" && operation.object_kind == DdlObjectKind::Table {
@@ -525,6 +554,21 @@ pub fn parse_ddl_operation_with_mode(
         operation.table_operation_ast = super::table_operations::parse(sql).ok();
     }
     Ok(operation)
+}
+
+fn create_table_like_operation(sql: &str, mode: SourceSqlMode) -> Option<DdlOperation> {
+    let ast = parse_create_table_like(sql, mode).ok()?;
+    Some(DdlOperation {
+        family: DdlFamily::Table,
+        object_kind: DdlObjectKind::Table,
+        primary_object: ast.name.clone(),
+        secondary_object: Some(ast.source.clone()),
+        index_ast: None,
+        create_table_ast: None,
+        create_table_like_ast: Some(ast),
+        alter_table_ast: None,
+        table_operation_ast: None,
+    })
 }
 
 fn parse_create_or_alter(
