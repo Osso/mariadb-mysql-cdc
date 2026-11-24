@@ -19,10 +19,8 @@ pub fn parse_create_table_like(
     if sql.contains("/*+") || sql.contains("/*!") || sql.contains("/*M!") {
         return Err("active CREATE TABLE comment is unsupported".into());
     }
-    let (tokens, quoted) = tokenize_ddl_with_quoted_flags_mode(
-        &sql,
-        mode.0.is_some_and(|bits| bits & (1 << 20) != 0),
-    )?;
+    let (tokens, quoted) =
+        tokenize_ddl_with_quoted_flags_mode(sql, mode.0.is_some_and(|bits| bits & (1 << 20) != 0))?;
     let mut position = 0;
     let keyword = |index: usize, expected: &str| {
         tokens
@@ -456,63 +454,6 @@ fn require_token(tokens: &[String], index: usize, expected: &str) -> Result<(), 
     }
 }
 
-#[cfg(test)]
-mod create_table_like_tests {
-    use super::*;
-
-    #[test]
-    fn parses_bounded_create_table_like_forms() {
-        for (sql, name, source, guarded) in [
-            ("CREATE TABLE clone LIKE base", "clone", "base", false),
-            (
-                "/* ordinary */ CREATE TABLE IF NOT EXISTS `clone` LIKE `base`;",
-                "clone",
-                "base",
-                true,
-            ),
-            (
-                "CREATE TABLE app.clone LIKE app.base",
-                "clone",
-                "base",
-                false,
-            ),
-        ] {
-            let ast = parse_create_table_like(sql, SourceSqlMode(None)).unwrap();
-            assert_eq!(ast.name, name);
-            assert_eq!(ast.source, source);
-            assert_eq!(ast.if_not_exists, guarded);
-        }
-        let operation = parse_ddl_operation_with_mode(
-            "CREATE TABLE `globalcomix`.`clone` LIKE `globalcomix`.`base`",
-            SourceSqlMode(None),
-        )
-        .unwrap();
-        assert!(operation.create_table_like_ast.is_some());
-        assert!(super::super::canonical::supports_automatic_semantic_recovery(&operation));
-    }
-
-    #[test]
-    fn rejects_create_table_like_variants_outside_the_boundary() {
-        for sql in [
-            "CREATE TEMPORARY TABLE clone LIKE base",
-            "CREATE TABLE clone LIKE base SELECT * FROM base",
-            "CREATE TABLE clone SELECT * FROM base",
-            "CREATE TABLE clone LIKE base PARTITION BY HASH(id) PARTITIONS 2",
-        ] {
-            assert!(
-                parse_create_table_like(sql, SourceSqlMode(None)).is_err(),
-                "{sql}"
-            );
-        }
-        let qualified = parse_create_table_like(
-            "CREATE TABLE app.clone LIKE other.base",
-            SourceSqlMode(None),
-        )
-        .unwrap();
-        assert_eq!(qualified.source_schema.as_deref(), Some("other"));
-    }
-}
-
 fn strict_index_identifier(token: Option<&String>, kind: &str) -> Result<String, String> {
     let token = token.ok_or_else(|| format!("{kind} is missing"))?;
     if token.is_empty()
@@ -812,4 +753,61 @@ fn reject_list_separator(tokens: &[String], start: usize) -> Result<(), String> 
 
 pub fn supports_automatic_index_ddl(sql: &str) -> bool {
     parse_simple_index_ddl(sql).is_ok()
+}
+
+#[cfg(test)]
+mod create_table_like_tests {
+    use super::*;
+
+    #[test]
+    fn parses_bounded_create_table_like_forms() {
+        for (sql, name, source, guarded) in [
+            ("CREATE TABLE clone LIKE base", "clone", "base", false),
+            (
+                "/* ordinary */ CREATE TABLE IF NOT EXISTS `clone` LIKE `base`;",
+                "clone",
+                "base",
+                true,
+            ),
+            (
+                "CREATE TABLE app.clone LIKE app.base",
+                "clone",
+                "base",
+                false,
+            ),
+        ] {
+            let ast = parse_create_table_like(sql, SourceSqlMode(None)).unwrap();
+            assert_eq!(ast.name, name);
+            assert_eq!(ast.source, source);
+            assert_eq!(ast.if_not_exists, guarded);
+        }
+        let operation = parse_ddl_operation_with_mode(
+            "CREATE TABLE `globalcomix`.`clone` LIKE `globalcomix`.`base`",
+            SourceSqlMode(None),
+        )
+        .unwrap();
+        assert!(operation.create_table_like_ast.is_some());
+        assert!(super::super::canonical::supports_automatic_semantic_recovery(&operation));
+    }
+
+    #[test]
+    fn rejects_create_table_like_variants_outside_the_boundary() {
+        for sql in [
+            "CREATE TEMPORARY TABLE clone LIKE base",
+            "CREATE TABLE clone LIKE base SELECT * FROM base",
+            "CREATE TABLE clone SELECT * FROM base",
+            "CREATE TABLE clone LIKE base PARTITION BY HASH(id) PARTITIONS 2",
+        ] {
+            assert!(
+                parse_create_table_like(sql, SourceSqlMode(None)).is_err(),
+                "{sql}"
+            );
+        }
+        let qualified = parse_create_table_like(
+            "CREATE TABLE app.clone LIKE other.base",
+            SourceSqlMode(None),
+        )
+        .unwrap();
+        assert_eq!(qualified.source_schema.as_deref(), Some("other"));
+    }
 }
