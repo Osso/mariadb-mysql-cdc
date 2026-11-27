@@ -1,5 +1,93 @@
 use super::*;
 
+const REPLICATED_CTAS_CREATE_SQL: &str = "CREATE TABLE `artists_total_projects_bak_20261127` (\n  `id` mediumint(8) unsigned NOT NULL DEFAULT 0,\n  `total_projects` mediumint(3) unsigned NOT NULL DEFAULT 0\n)";
+const REPLICATED_CTAS_QUERY_END: u64 = 241_148_243;
+const REPLICATED_CTAS_TABLE_MAP_START: u32 = 241_148_408;
+const REPLICATED_CTAS_TABLE_MAP_LENGTH: u32 = 30;
+const REPLICATED_CTAS_WRITE_LENGTH: u32 = 100;
+const REPLICATED_CTAS_XID_LENGTH: u32 = 19;
+const REPLICATED_CTAS_XID_END: u32 = REPLICATED_CTAS_TABLE_MAP_START
+    + REPLICATED_CTAS_TABLE_MAP_LENGTH
+    + REPLICATED_CTAS_WRITE_LENGTH
+    + REPLICATED_CTAS_XID_LENGTH;
+
+fn replicated_ctas_ddl() -> DdlEvent {
+    DdlEvent {
+        source_identity: "source#server-id=3".into(),
+        source_server_id: 3,
+        binlog_file: "mysqld-bin.003642".into(),
+        event_start_position: 241_148_006,
+        event_end_position: REPLICATED_CTAS_QUERY_END,
+        schema_name: "globalcomix".into(),
+        raw_sql: REPLICATED_CTAS_CREATE_SQL.into(),
+    }
+}
+
+fn replicated_ctas_header(event_length: u32, next_event_position: u32) -> EventHeader {
+    EventHeader {
+        timestamp: 1,
+        event_type: 0,
+        server_id: 3,
+        event_length,
+        next_event_position,
+        event_flags: 0,
+    }
+}
+
+fn replicated_ctas_group_events() -> Vec<(EventHeader, BinlogEvent)> {
+    let table_id = 1650;
+    vec![
+        (
+            replicated_ctas_header(
+                REPLICATED_CTAS_TABLE_MAP_LENGTH,
+                REPLICATED_CTAS_TABLE_MAP_START + REPLICATED_CTAS_TABLE_MAP_LENGTH,
+            ),
+            BinlogEvent::TableMapEvent(mysql_cdc::events::table_map_event::TableMapEvent {
+                table_id,
+                database_name: "globalcomix".into(),
+                table_name: "artists_total_projects_bak_20261127".into(),
+                column_types: vec![9, 9],
+                column_metadata: vec![0, 0],
+                null_bitmap: vec![false, false],
+                table_metadata: None,
+            }),
+        ),
+        (
+            replicated_ctas_header(
+                REPLICATED_CTAS_WRITE_LENGTH,
+                REPLICATED_CTAS_TABLE_MAP_START
+                    + REPLICATED_CTAS_TABLE_MAP_LENGTH
+                    + REPLICATED_CTAS_WRITE_LENGTH,
+            ),
+            BinlogEvent::WriteRowsEvent(MysqlCdcWriteRowsEvent {
+                table_id,
+                flags: 1,
+                columns_number: 2,
+                columns_present: vec![true, true],
+                rows: vec![RowData::new(vec![
+                    Some(MySqlValue::MediumInt(1)),
+                    Some(MySqlValue::MediumInt(2)),
+                ])],
+            }),
+        ),
+        (
+            replicated_ctas_header(REPLICATED_CTAS_XID_LENGTH, REPLICATED_CTAS_XID_END),
+            BinlogEvent::XidEvent(XidEvent { xid: 3_962_173_155 }),
+        ),
+    ]
+}
+
+fn replicated_ctas_query_event() -> BinlogEvent {
+    BinlogEvent::QueryEvent(QueryEvent {
+        thread_id: 1,
+        duration: 0,
+        error_code: 0,
+        status_variables: Vec::new(),
+        database_name: "globalcomix".into(),
+        sql_statement: REPLICATED_CTAS_CREATE_SQL.into(),
+    })
+}
+
 #[test]
 fn admitted_source_only_release_move_procedures_bypass_qualification_rejection() {
     for source_sql in [
@@ -1187,125 +1275,6 @@ fn altered_assistant_reply_reports_create_remains_translation_pending() {
 }
 
 #[test]
-fn row_binlog_ctas_create_promotes_pending_creates_table_and_applies_following_rows() {
-    let operations = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-    let executor = TransactionRecordingExecutor::with_operations(operations.clone());
-    let mut applier = crate::row::RowApplier::new(executor);
-    let journal = RecordingDdlReplayJournal::with_operations(operations.clone());
-    *journal.status.borrow_mut() = Some(DdlReplayStatus::TranslationPending);
-    let semantic_inventory = RecordingSemanticInventory {
-        absent_target_create_evidence: true,
-        ..RecordingSemanticInventory::default()
-    };
-    let resolver = FixtureSchemaResolver;
-    let mut state = StructuredEventState::new(Some("globalcomix".to_string()));
-    let mut current_file = "mysqld-bin.003642".to_string();
-    let mut transaction = TargetTransaction::default();
-    let event = BinlogEvent::QueryEvent(QueryEvent {
-        thread_id: 1,
-        duration: 0,
-        error_code: 0,
-        status_variables: Vec::new(),
-        database_name: "globalcomix".to_string(),
-        sql_statement: "CREATE TABLE `artists_total_projects_bak_20261127` (\n  `id` mediumint(8) unsigned NOT NULL DEFAULT 0,\n  `total_projects` mediumint(3) unsigned NOT NULL DEFAULT 0\n)".into(),
-    });
-    let header = EventHeader {
-        timestamp: 0,
-        event_type: 2,
-        server_id: 3,
-        event_length: 237,
-        next_event_position: 241_148_243,
-        event_flags: 0,
-    };
-    let mut context = StreamEventContext {
-        schema_resolver: &resolver,
-        state: &mut state,
-        target_transaction: &mut transaction,
-        checkpoint_store: Some(&NoopCheckpointStore),
-        transaction_checkpoint_table: Some("cdc.stream_checkpoint"),
-        transaction_checkpoint_name: Some("stream-binlog:test-source"),
-        current_file: &mut current_file,
-        group_config: TargetTransactionGroupConfig::default(),
-    };
-
-    let outcome = handle_ddl_event(
-        &mut applier,
-        &journal,
-        &semantic_inventory,
-        "production-source",
-        &mut context,
-        &header,
-        &event,
-    )
-    .expect("row-binlog CREATE TABLE replay")
-    .expect("row-binlog CREATE TABLE outcome");
-
-    assert_eq!(
-        outcome.resume_coordinate,
-        Some(BinlogCoordinate {
-            file: "mysqld-bin.003642".into(),
-            position: 241_148_243,
-        })
-    );
-    assert_eq!(
-        journal
-            .evidence
-            .borrow()
-            .as_ref()
-            .and_then(|evidence| evidence.generated_sql.as_deref()),
-        Some(
-            "CREATE TABLE `artists_total_projects_bak_20261127` (`id` MEDIUMINT UNSIGNED NOT NULL DEFAULT 0, `total_projects` MEDIUMINT UNSIGNED NOT NULL DEFAULT 0) ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
-        )
-    );
-    assert_eq!(
-        operations.borrow().as_slice(),
-        &[
-            "PROMOTE",
-            "EXEC",
-            "APPLIED",
-            "BEGIN",
-            "LOCK_CHECKPOINT",
-            "EXEC",
-            "CHECKPOINT",
-            "COMMIT"
-        ]
-    );
-
-    applier.apply_table_map(crate::row::TableMapEvent {
-        coordinate: BinlogCoordinate {
-            file: "mysqld-bin.003642".into(),
-            position: 241_148_408,
-        },
-        table: crate::row::RowTableMap {
-            table_id: 1650,
-            schema: "globalcomix".into(),
-            table: "artists_total_projects_bak_20261127".into(),
-            columns: vec!["id".into(), "total_projects".into()],
-            primary_key: Vec::new(),
-            generated_columns: Vec::new(),
-            signed_columns: Vec::new(),
-            enum_columns: Default::default(),
-            set_columns: Default::default(),
-        },
-    });
-    let row = std::collections::BTreeMap::from([
-        ("id".into(), mysql::Value::Int(1)),
-        ("total_projects".into(), mysql::Value::Int(2)),
-    ]);
-    applier
-        .apply_write_rows(&crate::row::WriteRowsEvent {
-            coordinate: BinlogCoordinate {
-                file: "mysqld-bin.003642".into(),
-                position: 241_148_500,
-            },
-            table_id: 1650,
-            rows: vec![row],
-        })
-        .expect("following Write_rows event applies");
-    assert_eq!(operations.borrow().last(), Some(&"EXEC"));
-}
-
-#[test]
 fn ctas_unsupported_partition_clause_stays_translation_pending() {
     assert_translation_pending_without_execution(
         "CREATE TABLE accounts (id BIGINT NOT NULL) ENGINE=InnoDB PARTITION BY HASH (id) PARTITIONS 2",
@@ -2031,6 +2000,213 @@ fn qualified_ddl_with_different_default_database_routes_to_translation_pending()
     );
 
     assert!(manual.is_some());
+}
+
+fn replay_replicated_ctas_fixture(
+    applier: &mut crate::row::RowApplier<TransactionRecordingExecutor>,
+    journal: &RecordingDdlReplayJournal,
+    semantic_inventory: &RecordingSemanticInventory,
+    checkpoint_store: &RecordingCheckpointStore,
+    ddl: &DdlEvent,
+    group: ReplicatedCreateGroup,
+) -> Result<StructuredEventOutcome, ApplyBinlogError> {
+    let query_event = replicated_ctas_query_event();
+    prepare_or_resume_replicated_ctas_table(
+        applier.executor(),
+        journal,
+        semantic_inventory,
+        ddl,
+        &query_event,
+    )?;
+    let mut state = StructuredEventState::new(Some("globalcomix".into()));
+    let mut target_transaction = TargetTransaction::default();
+    let mut current_file = ddl.binlog_file.clone();
+    ReplicatedCtasReplayContext {
+        applier,
+        schema_resolver: &FixtureSchemaResolver,
+        state: &mut state,
+        target_transaction: &mut target_transaction,
+        current_file: &mut current_file,
+        group_config: TargetTransactionGroupConfig::default(),
+        checkpoint_store: Some(checkpoint_store),
+        checkpoint_table: "cdc.stream_checkpoints",
+        checkpoint_name: "source#server-id=3",
+        journal,
+        ddl_event: ddl,
+    }
+    .apply(group)
+}
+
+#[test]
+fn replicated_ctas_replays_rows_and_checkpoints_at_xid() {
+    let operations = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let mut applier = crate::row::RowApplier::new(TransactionRecordingExecutor::with_operations(
+        std::rc::Rc::clone(&operations),
+    ));
+    let journal = RecordingDdlReplayJournal::with_operations(std::rc::Rc::clone(&operations));
+    *journal.status.borrow_mut() = Some(DdlReplayStatus::TranslationPending);
+    let semantic_inventory = RecordingSemanticInventory {
+        absent_target_create_evidence: true,
+        ..RecordingSemanticInventory::default()
+    };
+    let ddl = replicated_ctas_ddl();
+    let group = parse_replicated_create_group(&ddl, replicated_ctas_group_events())
+        .expect("valid CTAS group");
+    let checkpoint_store = RecordingCheckpointStore::new(std::rc::Rc::clone(&operations));
+    let outcome = replay_replicated_ctas_fixture(
+        &mut applier,
+        &journal,
+        &semantic_inventory,
+        &checkpoint_store,
+        &ddl,
+        group,
+    )
+    .expect("replay CTAS rows");
+
+    assert_eq!(
+        outcome.resume_coordinate.as_ref().unwrap().position,
+        u64::from(REPLICATED_CTAS_XID_END)
+    );
+    assert_eq!(
+        applier.executor().saved_positions.borrow().as_slice(),
+        &[u64::from(REPLICATED_CTAS_XID_END)]
+    );
+    assert!(checkpoint_store.saved_positions().is_empty());
+    assert_eq!(
+        operations
+            .borrow()
+            .iter()
+            .filter(|&&op| op == "EXEC")
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn replicated_ctas_restart_after_create_replays_empty_table_and_rejects_nonempty_table() {
+    let ddl = replicated_ctas_ddl();
+    let group = parse_replicated_create_group(&ddl, replicated_ctas_group_events())
+        .expect("valid CTAS group");
+    let operations = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let mut applier = crate::row::RowApplier::new(TransactionRecordingExecutor::with_operations(
+        std::rc::Rc::clone(&operations),
+    ));
+    let journal = RecordingDdlReplayJournal::with_operations(std::rc::Rc::clone(&operations));
+    let semantic_inventory = RecordingSemanticInventory {
+        absent_target_create_evidence: true,
+        ..RecordingSemanticInventory::default()
+    };
+    let evidence = super::super::super::ddl_semantics::DdlSemanticInventory::capture_evidence(
+        &semantic_inventory,
+        &ddl.raw_sql,
+        &ddl.binlog_file,
+        ddl.event_end_position,
+    )
+    .expect("capture CTAS evidence");
+    *journal.status.borrow_mut() = Some(DdlReplayStatus::Prepared);
+    *journal.evidence.borrow_mut() = Some(evidence.clone());
+    let checkpoint_store = RecordingCheckpointStore::new(std::rc::Rc::clone(&operations));
+    replay_replicated_ctas_fixture(
+        &mut applier,
+        &journal,
+        &semantic_inventory,
+        &checkpoint_store,
+        &ddl,
+        group,
+    )
+    .expect("resume after CREATE");
+    assert_eq!(
+        operations
+            .borrow()
+            .iter()
+            .filter(|&&op| op == "EXEC")
+            .count(),
+        2
+    );
+    assert_eq!(
+        applier.executor().saved_positions.borrow().as_slice(),
+        &[u64::from(REPLICATED_CTAS_XID_END)]
+    );
+    assert!(checkpoint_store.saved_positions().is_empty());
+
+    let blocked_operations = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let blocked_applier = crate::row::RowApplier::new(
+        TransactionRecordingExecutor::with_operations(std::rc::Rc::clone(&blocked_operations)),
+    );
+    let blocked_journal =
+        RecordingDdlReplayJournal::with_operations(std::rc::Rc::clone(&blocked_operations));
+    *blocked_journal.status.borrow_mut() = Some(DdlReplayStatus::Applied);
+    let blocked_evidence =
+        super::super::super::ddl_semantics::DdlSemanticInventory::capture_evidence(
+            &semantic_inventory,
+            &ddl.raw_sql,
+            &ddl.binlog_file,
+            ddl.event_end_position,
+        )
+        .expect("capture CTAS evidence");
+    *blocked_journal.evidence.borrow_mut() = Some(blocked_evidence.clone());
+    let nonempty_inventory = RecordingSemanticInventory {
+        absent_target_create_evidence: true,
+        target_row_count: 1,
+        create_observed_state: std::cell::RefCell::new(Some(
+            blocked_evidence.expected_post_state.clone(),
+        )),
+        ..RecordingSemanticInventory::default()
+    };
+    let error = prepare_or_resume_replicated_ctas_table(
+        blocked_applier.executor(),
+        &blocked_journal,
+        &nonempty_inventory,
+        &ddl,
+        &replicated_ctas_query_event(),
+    )
+    .expect_err("nonempty target blocks restart");
+    assert!(error.to_string().contains("existing rows"));
+    assert!(blocked_operations.borrow().is_empty());
+}
+
+#[test]
+fn replicated_ctas_rejects_present_target_and_extra_table_before_execution() {
+    let operations = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let applier = crate::row::RowApplier::new(TransactionRecordingExecutor::with_operations(
+        std::rc::Rc::clone(&operations),
+    ));
+    let journal = RecordingDdlReplayJournal::with_operations(std::rc::Rc::clone(&operations));
+    *journal.status.borrow_mut() = Some(DdlReplayStatus::TranslationPending);
+    let ddl = replicated_ctas_ddl();
+    let present_inventory = RecordingSemanticInventory {
+        present_target_create_evidence: true,
+        ..RecordingSemanticInventory::default()
+    };
+    let error = prepare_or_resume_replicated_ctas_table(
+        applier.executor(),
+        &journal,
+        &present_inventory,
+        &ddl,
+        &replicated_ctas_query_event(),
+    )
+    .expect_err("present destination blocks");
+    assert!(error.to_string().contains("already exists"));
+    assert!(operations.borrow().is_empty());
+
+    let mut group = replicated_ctas_group_events();
+    group.insert(
+        1,
+        (
+            replicated_ctas_header(30, REPLICATED_CTAS_TABLE_MAP_START + 60),
+            BinlogEvent::TableMapEvent(mysql_cdc::events::table_map_event::TableMapEvent {
+                table_id: 1651,
+                database_name: "globalcomix".into(),
+                table_name: "other_table".into(),
+                column_types: vec![3],
+                column_metadata: vec![0],
+                null_bitmap: vec![false],
+                table_metadata: None,
+            }),
+        ),
+    );
+    assert!(parse_replicated_create_group(&ddl, group).is_err());
+    assert!(operations.borrow().is_empty());
 }
 
 #[test]

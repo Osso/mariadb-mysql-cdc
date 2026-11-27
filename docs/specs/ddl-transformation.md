@@ -33,6 +33,32 @@ allowlist.
 - [x] Journal a zero-ended `CREATE TABLE` that may affect the configured source schema at the recovered range without executing it as standalone DDL or checkpointing within its source group. Block other zero-ended DDL without persisting the statement. Preserve the immutable identity of any previously persisted malformed row.
 - [x] An exact position-only approval permits recording the corrected pending range for a matching legacy `0:0` row under the existing stream lease. Prove the range from the source at the durable checkpoint. Stop before processing or checkpointing the group; preserve the original barrier and reject mismatches without journal writes.
 
+### Generic replicated CTAS group
+
+- [x] For a modeled, unqualified `CREATE TABLE` Query immediately after the
+      source GTID, collect and validate the complete row-binlog group before any
+      target change: optional omitted row annotation, one matching table map,
+      `Write_rows` events for that table only, and the XID at the exact group end.
+      Require nonempty table-map type-family and nullability matches to the
+      CREATE definition; validate per-type metadata and each row-cell type.
+      Require explicit source charset/collation for `CHAR`/`VARCHAR` byte widths.
+      Reject extra tables, updates, deletes, unexpected packets,
+      invalid flags, and inconsistent physical positions.
+- [x] Require the destination table to be absent in the fenced target pre-state.
+      Execute only translator-generated MySQL DDL; do not execute source SQL.
+      Keyless inserts are allowed only through this CTAS group path.
+- [x] After a crash following CREATE, require the exact journaled target
+      definition and an empty table before replaying inserts. Block a divergent
+      definition or non-empty table.
+- [x] Apply the inserts, journal transition, and checkpoint in one target
+      transaction. Advance the checkpoint only to the group's XID end, never to
+      the CREATE Query or Table_map position.
+
+Focused behavioral tests in `src/live/structured_stream/tests/ddl_replay.rs`
+cover successful replay, XID checkpoint placement, restart after CREATE, a
+non-empty restart target, and target-present/extra-table rejection. These tests
+use recording target services; they do not claim a live database replay.
+
 ### One approved source-only CREATE group
 
 - [x] An exact approval binds the source identity, predecessor checkpoint, physical DDL range, statement hash, schema/table, omitted annotation size, insert packet count and XID. Require a zero-ended `CREATE TABLE`, exactly one matching table map, only inserts for that map, and the exact real XID. Reject unexpected packets, positions or flags before target writes.
@@ -180,7 +206,7 @@ clause combinations, full `ALTER TABLE`, or all `CREATE TABLE` syntax.
 | Shared column types (`CREATE TABLE`, `ADD COLUMN`) | Signed/unsigned `TINYINT`, `SMALLINT`, `MEDIUMINT`, `INT`/`INTEGER`, `BIGINT`; `BOOL`/`BOOLEAN` as `TINYINT`; `DECIMAL`/`NUMERIC`; `FLOAT`; `DOUBLE`/`DOUBLE PRECISION`; `CHAR`, `VARCHAR`, `BINARY`, `VARBINARY`; text/blob families; `DATE`, `TIME`, `DATETIME`, `TIMESTAMP`, `YEAR`, and `JSON`. | Parsed type parameters must be canonical and bounded. `REAL`, `ZEROFILL`, and other mode-dependent qualifiers remain runtime barriers until modeled. | Existing bounded coverage; not requalified here. |
 | Definitions and defaults | `NULL`/`NOT NULL`, modeled literal defaults, comments, character-set/collation handling; source literal decoding uses captured standard or `NO_BACKSLASH_ESCAPES` SQL mode. `ALTER COLUMN SET DEFAULT <literal>` and `DROP DEFAULT` derive compatibility from the existing target column. For `TEXT`/`MEDIUMTEXT` string defaults, source `ALTER TABLE t ALTER COLUMN body SET DEFAULT '{}'` emits a complete target-derived `MODIFY COLUMN` definition with MySQL expression default `(_utf8mb4'{}')`, rather than `ALTER COLUMN ... SET DEFAULT`. Nullable ordinary-scalar default removal renders `SET DEFAULT NULL`; nullable TEXT removal renders a full target-derived `MODIFY COLUMN` definition with `DEFAULT NULL`. | Captured source SQL mode is immutable; absent, malformed, unsupported, or replay-mismatched required context blocks before target SQL. The `MODIFY COLUMN` renderer requires an ordinary existing target column and preserves its type, nullability, character set, collation, comment, and position. Generated or otherwise unmodeled column attributes, expressions, type-mismatched/out-of-range literals, and `NOT NULL SET DEFAULT NULL` block before target SQL. | Native source-mode harness proves exact bytes, raw identity, mode evidence, and restart; native default harness proves values/metadata, `SET/DROP DEFAULT`, and restart. |
 | `ALTER TABLE` columns | `ADD`, `MODIFY`, `CHANGE [COLUMN] old new definition`, `RENAME COLUMN`, `DROP COLUMN`; `FIRST` or `AFTER` positioning where modeled. Same-event `ADD COLUMN` plus `ALTER COLUMN SET/DROP DEFAULT` folds the final default into one atomic target `ADD`. `CHANGE` updates affected primary-key, index, and FK references in derived post-state. | Existing ordinary column and unambiguous fenced target state required; generated/JSON/`AUTO_INCREMENT` modification and unmodeled clause combinations remain runtime barriers. | Native default harness proves MariaDB final-default-before-backfill behavior, old rows and future inserts for TEXT, integer, NOT NULL VARCHAR default removal, and nullable defaults, plus restart. |
-| Row-binlog `CREATE TABLE ... SELECT` event shape | Admit the schema-only `CREATE TABLE` Query event emitted for a row-logged `CREATE TABLE ... SELECT`; parse and transform its bounded column definitions, then apply following `Write_rows` events in binlog order. A primary key is optional. | Target table must be absent in fenced pre-state. Use modeled types, defaults, and options only. Reject temporary tables, `LIKE`, partitioning, and any unmodeled grammar. Never execute source SQL. | Focused replay tests prove pending-row promotion, MySQL SQL generation, a following insert without a primary key, checkpoint ordering, and rejection of present-target and partitioned forms. |
+| Row-binlog `CREATE TABLE ... SELECT` event shape | Admit only a modeled, unqualified CREATE Query followed by one same-table `Table_map`, same-table inserts, and the exact group-ending XID. | Validate the full group before target changes; require absent destination and modeled definitions; do not run source SQL. Keyless inserts are limited to this path. | Focused recording-service tests cover group rejection, restart after CREATE, and checkpoint at XID; no live database replay is claimed. |
 | `ALTER TABLE` options | Modeled common clauses admit no options, final `ALGORITHM=INPLACE, LOCK=NONE`, or explicit final source `ALGORITHM=COPY, LOCK=SHARED`. Source options remain typed in AST/canonical evidence and generated MySQL SQL except for the exact approved `llm_audit_log` target-only exception below. Ordinary leading line/block comments are inert for all modeled ALTER clauses; the raw journal statement remains unchanged. Leading `-- ` comments retain their existing generated-SQL preservation. Guarded column/key additions remain all-absent or all-exact-present under the existing semantic fence; an accompanying `MODIFY` still requires execution. | Other source option pairs, interior comments with options, unmodeled clauses, and partially present or divergent guarded objects block. `ALGORITHM=INSTANT` without `LOCK` admits only a nonempty list of fully modeled `ADD COLUMN` clauses; mixed non-ADD, index, default, modify or drop clauses, and any `LOCK`, remain blocked. | Exact event has targeted translation and semantic-state proof; real MySQL 8.4.8 replay of the previous rendering failed with 1845. Target-only COPY/SHARED translation has targeted tests; its historical full replay remains unclaimed here. Explicit source COPY/SHARED has native `f147c53` exact-event PASS and final `48c775d` deployment/progress proof below. |
 | Table lifecycle | Strict unqualified single-table `DROP TABLE [IF EXISTS]`, ordered atomic `RENAME TABLE old TO new [, old TO new ...]`, and `TRUNCATE [TABLE] name`. Ordinary leading or trailing comments, including MariaDB's server-rewritten trailing `DROP TABLE \`name\` /* generated by server */` form, are inert syntax; target SQL uses the parsed identifier. Evidence includes affected table definitions, row count, auto-increment, indexes, FKs, and triggers; truncate derives row count zero and auto-increment reset when present. Target inventory disables `information_schema` statistics caching so post-`TRUNCATE`/restart `AUTO_INCREMENT` evidence is fresh. | InnoDB base table and complete runtime metadata required. Rename requires an unoccupied destination and preserves incoming/outgoing FK bindings. DROP/TRUNCATE require no references from other tables in the configured schema. Semantically active executable/version comments, optimizer hints, multi-table DROP, qualified, temporary, cascade, or extra-token forms block. | Real replay covers rename with generated/named and inbound/self FKs, indexes, and triggers; truncate row clearing/auto-increment reset and restart; drop and restart; and absent `IF EXISTS` no-op followed by DML. |
 | Indexes | Existing admitted named ordinary/unique key additions and strict standalone `CREATE INDEX`/`DROP INDEX` rules; ordinary leading `--`, `#`, and `/* ... */` comments are inert for supported standalone forms. Ordinary `DROP INDEX` in ALTER is target-derived. | Existing grammar, qualification and interior/active-comment guards remain; new index/constraint grammar, FK-dependent index changes, and unmodeled key parts/options remain runtime barriers. | VERIFIED: focused comment regression and native five-path crash/restart replay; deployment state is recorded separately. |
@@ -635,6 +661,8 @@ backslashes, cross-schema forms, and an existing target table.
 
 - `src/live/structured_stream.rs` — reads ordered QueryEvents and enforces the
   checkpoint barrier.
+- `src/live/structured_stream/replicated_ctas_group.rs` — validates the complete
+  row-binlog CREATE group and its physical XID boundary before target changes.
 - `src/live/ddl_semantics.rs` — dispatches current DDL transformations and
   captures semantic evidence.
 - `src/live/query_charset_context.rs` — fail-closed MariaDB QueryEvent status
@@ -657,8 +685,7 @@ backslashes, cross-schema forms, and an existing target table.
 
 The current slice is covered by:
 
-- [x] `src/row/tests.rs` — plain INSERT applies a source `Write_rows` event to a
-      keyless table; updates and deletes still require primary-key identity.
+- [x] `src/row/tests.rs` — keyless INSERT is limited to the CTAS-specific row applier; ordinary INSERT, UPDATE, and DELETE retain primary-key checks.
 - [x] `src/live/ddl_semantics/tests.rs` — deterministic production `ADD COLUMN`,
       `ADD KEY`/MariaDB `ADD INDEX`, `ADD UNIQUE KEY`, generic and exact `DROP PROCEDURE`,
       and exact `DROP TRIGGER IF EXISTS` SQL/no-op behavior, plus the exact-hash source-only
@@ -677,10 +704,10 @@ The current slice is covered by:
       atomic ALTER when both columns are absent, suppresses SQL when both exact
       columns are present, and blocks partial or divergent pre-state; its
       `ALGORITHM=INPLACE` and other near-misses remain pending; unsupported CREATE
-      remains pending without target/checkpoint execution. The row-binlog CTAS
-      replay promotes the pending journal row, emits the exact MySQL table definition,
-      applies the following keyless insert, and checkpoints once; existing-target
-      and partitioned forms stay blocked. `unsupported_ddl_keeps_replicator_alive_at_unchanged_checkpoint`
+      remains pending without target/checkpoint execution. Replicated CTAS tests
+      cover full-group admission, target-present/extra-table rejection, restart
+      after CREATE, non-empty-target rejection, keyless row replay, and checkpoint
+      placement at XID. `unsupported_ddl_keeps_replicator_alive_at_unchanged_checkpoint`
       proves the durable block loop retries from the unchanged checkpoint.
 - [x] `production_tinyint_unsigned_add_column_normalizes_display_width`,
       `already_present_tinyint_add_column_has_equal_pre_and_post_state`,

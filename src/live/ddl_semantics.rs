@@ -81,6 +81,10 @@ pub trait DdlSemanticInventory {
     ) -> Result<String, String> {
         self.observe_target_state(sql)
     }
+
+    fn read_target_table_row_count(&self, _table: &str) -> Result<u64, String> {
+        Err("target table row count is unavailable".into())
+    }
     fn expected_target_state(&self, sql: &str) -> Result<String, String>;
     fn expected_target_state_with_evidence(
         &self,
@@ -476,6 +480,14 @@ impl DdlSemanticInventory for LiveDdlSemanticInventory {
         let mode = source_mode_from_evidence(evidence)?;
         let operation = parse_semantic_operation_with_mode(sql, mode)?;
         self.observe_operation(&operation)
+    }
+
+    fn read_target_table_row_count(&self, table: &str) -> Result<u64, String> {
+        let runtime = self
+            .target
+            .read_table_runtime(&self.target_schema, table)
+            .map_err(|error| format!("read target table row count: {error}"))?;
+        Ok(runtime.row_count)
     }
 
     fn expected_target_state(&self, sql: &str) -> Result<String, String> {

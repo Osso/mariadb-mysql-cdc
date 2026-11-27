@@ -59,6 +59,8 @@ mod ddl;
 mod event;
 mod init;
 mod position_repair;
+mod replicated_ctas_group;
+use replicated_ctas_group::{ReplicatedCreateGroup, parse_replicated_create_group};
 mod rows;
 mod schema;
 mod source_only_create_group;

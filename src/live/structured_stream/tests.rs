@@ -142,6 +142,10 @@ fn fixture_table_schema(
     match (table, column_count) {
         ("audit_log", 3) => Ok(schema(vec!["id", "account_id", "message"])),
         ("accounts", 5) => Ok(schema(vec!["id", "name", "balance", "note", "created_at"])),
+        ("artists_total_projects_bak_20261127", 2) => Ok(schema_with_primary_key(
+            vec!["id", "total_projects"],
+            Vec::new(),
+        )),
         ("accounts", 6) => Ok(schema(vec![
             "id",
             "name",
@@ -278,6 +282,7 @@ struct RecordingSemanticInventory {
     use_live_transform: bool,
     present_target_create_evidence: bool,
     absent_target_create_evidence: bool,
+    target_row_count: u64,
     create_observed_state: std::cell::RefCell<Option<String>>,
 }
 
@@ -297,6 +302,7 @@ impl Default for RecordingSemanticInventory {
             use_live_transform: false,
             present_target_create_evidence: false,
             absent_target_create_evidence: false,
+            target_row_count: 0,
             create_observed_state: std::cell::RefCell::new(None),
         }
     }
@@ -394,6 +400,10 @@ impl super::super::ddl_semantics::DdlSemanticInventory for RecordingSemanticInve
             Some(error) => Err(error.clone()),
             None => Ok(self.evidence.clone()),
         }
+    }
+
+    fn read_target_table_row_count(&self, _table: &str) -> Result<u64, String> {
+        Ok(self.target_row_count)
     }
 
     fn observe_target_state(&self, _sql: &str) -> Result<String, String> {

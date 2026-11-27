@@ -61,11 +61,13 @@ arithmetic. Never use a fake Rotate, a resent Format Description, or lengths
 inferred from omitted row annotations as an anchor.
 If the position is not proven, stop before writing a journal row.
 
-A zero-ended `CREATE TABLE` that may affect the configured source schema
-remains `translation_pending` at the recovered range. Other zero-ended DDL
-blocks without writing a journal row. A position does not prove that a Query is standalone DDL: a grouped
-CREATE can be followed by row events and an XID. Do not execute the CREATE as
-ordinary DDL or checkpoint at its end.
+A zero-ended `CREATE TABLE` that may affect the configured source schema is
+not executed as standalone DDL. Other zero-ended DDL blocks without writing a
+journal row. A position does not prove that a Query is standalone DDL: a grouped
+CREATE can be followed by row events and an XID. The automatic replicated CTAS
+path below admits only a fully validated group and checkpoints at its XID; if
+that path cannot prove the whole group, keep the DDL barrier and do not change
+the target.
 
 For an existing `0:0` pending row, `CDC_APPROVED_DDL_POSITION_REPAIR` permits a
 position-only startup attempt. Its value is
@@ -77,6 +79,31 @@ both the approval and the immutable legacy journal row. Insert or confirm one
 `translation_pending` row at the correct range and stop. The original row stays
 unchanged; neither row authorizes table replay or checkpoint advancement. An
 absent or mismatched approval does not change journal state.
+
+### Automatic replicated `CREATE TABLE ... SELECT` group
+
+This path needs no operator approval and writes the materialized source rows to
+the target. It accepts only a modeled, unqualified `CREATE TABLE` definition
+for the configured source schema, a destination absent from the fenced target
+pre-state, one matching `Table_map`, inserts for that table only, and the
+physical XID that ends the group. Validate every event, table identity, column
+type family, nullability, per-type metadata, row-cell type, flag, and boundary
+before target DDL or row changes. A `CHAR`/`VARCHAR` column needs an explicit
+source charset or collation so the table-map byte width can be proven; otherwise
+block the group. Reject other table maps,
+updates, deletes, unexpected events, malformed positions, and an XID that does
+not end the captured group. Never execute the source Query SQL; execute only the
+SQL produced by the DDL translator.
+
+The target CREATE is an implicit-commit boundary. After it succeeds, journal
+evidence records the expected target definition. If the process restarts before
+the row transaction commits, require that exact definition and an empty target
+table, then replay the buffered inserts. A non-empty or divergent target blocks
+replay. Apply the rows and the journal-to-checkpoint transition in the target
+transaction; persist the source checkpoint only at the group's XID end. Thus a
+crash before that commit leaves the checkpoint before the group and permits a
+safe replay of the inserts. A rejected group remains behind its durable DDL
+barrier. This is not an ongoing table exclusion.
 
 ### Approved source-only CREATE group
 
@@ -176,22 +203,8 @@ coordinate, and checkpoint must not be edited manually.
 
 ### Row-binlog `CREATE TABLE ... SELECT` recovery
 
-MariaDB row-format binlogs can represent `CREATE TABLE ... SELECT` as a plain
-schema-only `CREATE TABLE` Query event, followed by `Write_rows` events for the
-copied rows. The translator admits the plain Query event through the shared
-CREATE AST and normal pending-row promotion path; it does not parse or execute
-the original SELECT. It requires the destination table to be absent in the
-fenced target pre-state and emits deterministic MySQL SQL from modeled columns.
-
-The bounded parser requires an ordinary unqualified table name and supported
-column definitions/options. It rejects `TEMPORARY`, `LIKE`, partitioning, and
-unmodeled clauses. A primary key is optional. Row INSERT events can apply to a
-keyless table; UPDATE and DELETE still require primary-key identity. The existing
-`translation_pending` row is promoted once, generated SQL executes, target
-metadata is checked, and the journal/checkpoint transition is atomic. Following
-row events then use the normal row applier. The replay tests cover the reported
-two-column event shape, target collision, unsupported partitioning, and a
-following keyless insert; they do not prove a live production recovery.
+The automatic replicated CTAS contract, full-group validation, restart behavior,
+and focused test proof are documented in the [DDL transformation contract](specs/ddl-transformation.md#generic-replicated-ctas-group). Ordinary row replay still requires primary-key metadata and values; only the validated CTAS group path can insert into its newly created keyless destination.
 
 ### Curated-strip persisted-pending replay harnesses
 

@@ -14,8 +14,9 @@ metadata for the same id.
 The applier translates full row images into target DML:
 
 - `WriteRowsEvent` becomes a plain `INSERT` with every writable, non-generated
-  source column. A primary key is included when present but is not required for
-  INSERT.
+  source column. Ordinary row replay requires primary-key metadata and values.
+  The validated replicated-CTAS group path alone may insert into its newly
+  created keyless destination.
 - `UpdateRowsEvent` uses the after image for assignments. When the primary key
   changes, the statement assigns every writable, non-generated after-image
   column and predicates on every before-image primary-key column. When it does
@@ -81,8 +82,9 @@ remains the staged `sync` operation.
 
 Updates and deletes use primary-key values from the table map. A row event with
 no table map fails before reaching the target; UPDATE and DELETE also fail when
-primary-key metadata or required key values are missing. INSERT can apply to a
-keyless table.
+primary-key metadata or required key values are missing. Ordinary INSERT replay
+also requires a primary key. Only inserts inside a fully validated replicated
+`CREATE TABLE ... SELECT` group can target a keyless table.
 
 ## Error Context
 
