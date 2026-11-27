@@ -100,15 +100,31 @@ updates, deletes, unexpected events, malformed positions, and an XID that does
 not end the captured group. Never execute the source Query SQL; execute only the
 SQL produced by the DDL translator.
 
-The target CREATE is an implicit-commit boundary. After it succeeds, journal
-evidence records the expected target definition. If the process restarts before
-the row transaction commits, require that exact definition and an empty target
-table, then replay the buffered inserts. A non-empty or divergent target blocks
-replay. Apply the rows and the journal-to-checkpoint transition in the target
-transaction; persist the source checkpoint only at the group's XID end. Thus a
-crash before that commit leaves the checkpoint before the group and permits a
-safe replay of the inserts. A rejected group remains behind its durable DDL
-barrier. This is not an ongoing table exclusion.
+For a CREATE definition with a primary key, the target CREATE is an
+implicit-commit boundary. After it succeeds, journal evidence records the
+expected target definition. If the process restarts before the row transaction
+commits, require that exact definition and an empty target table, then replay
+the buffered inserts. Apply the rows and journal-to-checkpoint transition in
+the target transaction; persist the source checkpoint only at the group's XID
+end. A CREATE target error leaves the prepared barrier unresolved and returns a
+DDL-blocked error instead of restarting the stream.
+
+For a validated keyless CREATE, record source-only evidence with
+`generated_sql = NULL`, and require the target table to be absent in the
+captured pre-state and expected post-state. Do not create the target or apply
+the group's rows. Transition the journal and checkpoint at the XID in one
+target transaction. This source-only resolution does not create an ongoing
+table exclusion: a later row event for that absent table reaches normal row
+application and fails as a target error. Keyless UPDATE/DELETE handling remains
+blocked by the existing group validator.
+
+Prepared keyless CTAS evidence written by the old image contains generated SQL.
+The journal update guard makes all evidence immutable after `prepared`, and the
+current journal API has no guarded prepared-to-prepared evidence replacement.
+Such a row remains blocked without changing its evidence or checkpoint. Safe
+automatic recovery requires a journal guard/API change that conditionally
+replaces the exact old prepared evidence with source-only evidence after proving
+the target is absent; do not edit the journal by hand.
 
 ### Approved source-only CREATE group
 

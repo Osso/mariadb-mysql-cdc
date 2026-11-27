@@ -47,9 +47,11 @@ allowlist.
       invalid flags, and inconsistent physical positions.
 - [x] Require the destination table to be absent in the fenced target pre-state.
       The CTAS-only parser may admit the observed keyless CREATE with no table
-      options; the shared standalone CREATE grammar remains strict. Execute only
-      translator-generated MySQL DDL; do not execute source SQL. Keyless inserts
-      are allowed only through this CTAS group path.
+      options; the shared standalone CREATE grammar remains strict. For keyed
+      definitions, execute only translator-generated MySQL DDL; do not execute
+      source SQL. For keyless definitions, validate the full group, record
+      source-only evidence with `generated_sql = NULL`, skip the target CREATE
+      and grouped rows, and checkpoint with the journal transition at the XID.
 - [x] Persist the CTAS parser marker and source SQL mode in evidence. Resume
       observation and expected-state checks must reparse in that same mode.
 - [x] After a crash following CREATE, require the exact journaled target
@@ -60,9 +62,12 @@ allowlist.
       the CREATE Query or Table_map position.
 
 Focused behavioral tests in `src/live/structured_stream/tests/ddl_replay.rs`
-cover successful replay, XID checkpoint placement, restart after CREATE, a
-non-empty restart target, and target-present/extra-table rejection. These tests
-use recording target services; they do not claim a live database replay.
+cover keyed replay, keyless source-only resolution, XID checkpoint placement,
+restart after CREATE, a non-empty restart target, and target-present/extra-table
+rejection. A keyless prepared row from the old image remains blocked because the
+journal update guard and API do not support guarded evidence replacement; no
+manual journal edit is allowed. These tests use recording target services; they
+do not claim a live database replay.
 
 ### One approved source-only CREATE group
 

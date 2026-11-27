@@ -19,6 +19,7 @@ pub(super) struct ReplicatedCreateGroup {
     pub(super) xid_event: mysql_cdc::events::xid_event::XidEvent,
     pub(super) xid_end: u32,
     pub(super) annotation_bytes: u32,
+    pub(super) has_primary_key: bool,
 }
 
 #[cfg(test)]
@@ -43,6 +44,7 @@ pub(super) fn parse_replicated_create_group_with_mode(
         super::super::ddl_semantics::parse_replicated_ctas_operation_with_mode(&ddl.raw_sql, mode)?
             .create_table_ast
             .ok_or_else(|| "CTAS group lacks a modeled CREATE TABLE AST".to_string())?;
+    let has_primary_key = !create_table.primary_key.is_empty();
     let table_name = create_table.name;
     let table_charset = create_table.character_set.or_else(|| {
         create_table
@@ -99,6 +101,7 @@ pub(super) fn parse_replicated_create_group_with_mode(
         xid_event,
         xid_end,
         annotation_bytes,
+        has_primary_key,
     })
 }
 

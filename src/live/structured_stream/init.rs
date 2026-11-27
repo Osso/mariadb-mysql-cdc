@@ -354,13 +354,22 @@ fn replay_replicated_create_group<C: StreamCheckpointStore>(
         ddl_event,
     )?;
 
-    prepare_or_resume_replicated_ctas_table(
-        runtime.applier.executor(),
-        &runtime.ddl_replay_journal,
-        &runtime.semantic_inventory,
-        ddl_event,
-        query_event,
-    )?;
+    if group.has_primary_key {
+        prepare_or_resume_replicated_ctas_table(
+            runtime.applier.executor(),
+            &runtime.ddl_replay_journal,
+            &runtime.semantic_inventory,
+            ddl_event,
+            query_event,
+        )?;
+    } else {
+        prepare_or_resume_keyless_replicated_ctas(
+            &runtime.ddl_replay_journal,
+            &runtime.semantic_inventory,
+            ddl_event,
+            query_event,
+        )?;
+    }
     runtime
         .schema_resolver
         .invalidate_schema(&ddl_event.schema_name);
@@ -376,6 +385,7 @@ fn replay_replicated_create_group<C: StreamCheckpointStore>(
         checkpoint_name,
         journal: &runtime.ddl_replay_journal,
         ddl_event,
+        source_only: !group.has_primary_key,
     }
     .apply(group)?;
     runtime.source_row_transaction_open = false;
@@ -428,6 +438,90 @@ fn flush_and_validate_ctas_checkpoint<C: StreamCheckpointStore>(
         position: ddl_event.event_start_position,
     };
     ensure_resolved_ddl_checkpoint_advances(checkpoint_store, &ddl_start)
+}
+
+pub(super) fn prepare_or_resume_keyless_replicated_ctas<J, S>(
+    journal: &J,
+    semantic_inventory: &S,
+    ddl_event: &DdlEvent,
+    query_event: &BinlogEvent,
+) -> Result<(), ApplyBinlogError>
+where
+    J: DdlReplayJournal,
+    S: DdlSemanticInventory,
+{
+    let status = journal
+        .read_status(ddl_event)
+        .map_err(ApplyBinlogError::Statement)?;
+    if status.is_none() {
+        ensure_translation_pending(journal, ddl_event)?;
+    }
+    let status = status.unwrap_or(DdlReplayStatus::TranslationPending);
+    let mut evidence =
+        capture_replicated_ctas_ddl_evidence(semantic_inventory, journal, ddl_event, query_event)?;
+    evidence.transformation_version = "replicated-ctas-source-only-v1".into();
+    evidence.generated_sql = None;
+    evidence.expected_post_state = evidence.pre_state.clone();
+    let mut ast: serde_json::Value = serde_json::from_str(&evidence.canonical_ast)
+        .map_err(|error| ApplyBinlogError::Statement(format!("CTAS evidence JSON: {error}")))?;
+    ast["kind"] = serde_json::json!("replicated_ctas_source_only");
+    evidence.canonical_ast = serde_json::to_string(&ast)
+        .map_err(|error| ApplyBinlogError::Statement(format!("CTAS evidence JSON: {error}")))?;
+
+    match status {
+        DdlReplayStatus::TranslationPending => {
+            journal
+                .prepare(ddl_event, &evidence)
+                .map_err(ApplyBinlogError::Statement)?;
+        }
+        DdlReplayStatus::Prepared | DdlReplayStatus::Applied => {
+            let recorded = journal
+                .read_evidence(ddl_event)
+                .map_err(ApplyBinlogError::Statement)?
+                .ok_or_else(|| {
+                    ApplyBinlogError::Statement("replicated CTAS evidence is missing".into())
+                })?;
+            if status == DdlReplayStatus::Prepared && recorded.generated_sql.is_some() {
+                return Err(ApplyBinlogError::DdlBlocked(
+                    "prepared keyless CTAS evidence cannot be changed to source-only: the journal update guard makes prepared evidence immutable; upgrade the journal guard and add an exact-evidence prepared-to-prepared transition before replay".into(),
+                ));
+            }
+            if recorded.generated_sql.is_some()
+                || recorded.pre_state != recorded.expected_post_state
+                || recorded.transformation_version != evidence.transformation_version
+            {
+                return Err(ApplyBinlogError::DdlBlocked(
+                    "keyless CTAS journal evidence is not a source-only absent-target record"
+                        .into(),
+                ));
+            }
+            let observed = semantic_inventory
+                .observe_target_state_with_evidence(&ddl_event.raw_sql, &recorded)
+                .map_err(ApplyBinlogError::Statement)?;
+            if observed != recorded.pre_state {
+                journal
+                    .mark_blocked(ddl_event)
+                    .map_err(ApplyBinlogError::Statement)?;
+                return Err(ApplyBinlogError::DdlBlocked(
+                    "source-only keyless CTAS target is not absent as recorded".into(),
+                ));
+            }
+        }
+        _ => {
+            return Err(ApplyBinlogError::DdlBlocked(format!(
+                "keyless replicated CTAS journal status {} is not replayable at {}:{}",
+                status.as_str(),
+                ddl_event.binlog_file,
+                ddl_event.event_start_position
+            )));
+        }
+    }
+    if status != DdlReplayStatus::Applied {
+        journal
+            .mark_applied(ddl_event)
+            .map_err(ApplyBinlogError::Statement)?;
+    }
+    Ok(())
 }
 
 pub(super) fn prepare_or_resume_replicated_ctas_table<E, J, S>(
@@ -565,7 +659,12 @@ where
             sql: target_sql,
             params: Vec::new(),
         })
-        .map_err(|error| ApplyBinlogError::Target(error.to_string()))?;
+        .map_err(|error| {
+            ApplyBinlogError::DdlBlocked(format!(
+                "replicated CTAS target CREATE failed at {}:{}; prepared barrier remains unresolved: {error}",
+                ddl_event.binlog_file, ddl_event.event_start_position
+            ))
+        })?;
     verify_automatic_ddl_postcondition(semantic_inventory, journal, ddl_event, &evidence)?;
     journal
         .mark_applied(ddl_event)
@@ -673,6 +772,7 @@ pub(super) struct ReplicatedCtasReplayContext<'a, E, R, C, J> {
     pub(super) checkpoint_name: &'a str,
     pub(super) journal: &'a J,
     pub(super) ddl_event: &'a DdlEvent,
+    pub(super) source_only: bool,
 }
 
 impl<E, R, C, J> ReplicatedCtasReplayContext<'_, E, R, C, J>
@@ -686,10 +786,40 @@ where
         mut self,
         group: ReplicatedCreateGroup,
     ) -> Result<StructuredEventOutcome, ApplyBinlogError> {
+        if self.source_only {
+            let cursor = self.source_only_group_end_cursor(&group)?;
+            return self.apply_xid(group.xid_header, group.xid_event, group.xid_end, cursor);
+        }
         let cursor = self.apply_annotation(group.annotation, group.annotation_bytes)?;
         let cursor = self.apply_table_map(group.table_map_header, group.table_map, cursor)?;
         let cursor = self.apply_writes(group.writes, cursor)?;
         self.apply_xid(group.xid_header, group.xid_event, group.xid_end, cursor)
+    }
+
+    fn source_only_group_end_cursor(
+        &self,
+        group: &ReplicatedCreateGroup,
+    ) -> Result<u64, ApplyBinlogError> {
+        let event_bytes = group
+            .table_map_header
+            .event_length
+            .checked_add(
+                group
+                    .writes
+                    .iter()
+                    .try_fold(0_u32, |total, (header, _)| {
+                        total.checked_add(header.event_length)
+                    })
+                    .ok_or_else(|| {
+                        ApplyBinlogError::DdlBlocked("CTAS group position overflow".into())
+                    })?,
+            )
+            .ok_or_else(|| ApplyBinlogError::DdlBlocked("CTAS group position overflow".into()))?;
+        self.ddl_event
+            .event_end_position
+            .checked_add(u64::from(group.annotation_bytes))
+            .and_then(|cursor| cursor.checked_add(u64::from(event_bytes)))
+            .ok_or_else(|| ApplyBinlogError::DdlBlocked("CTAS group position overflow".into()))
     }
 
     fn apply_annotation(
