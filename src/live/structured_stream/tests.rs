@@ -346,7 +346,7 @@ impl super::super::ddl_semantics::DdlSemanticInventory for RecordingSemanticInve
             let operation = super::super::ddl_semantics::parse_ddl_operation(sql)?;
             let tables = if self.present_target_create_evidence {
                 vec![crate::inventory::TableInventory {
-                    name: "accounts".to_string(),
+                    name: operation.primary_object.clone(),
                     table_type: "BASE TABLE".to_string(),
                     engine: Some("InnoDB".to_string()),
                     collation: Some("utf8mb4_unicode_ci".to_string()),

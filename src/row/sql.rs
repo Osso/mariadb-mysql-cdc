@@ -3,11 +3,14 @@ use crate::probe::BinlogCoordinate;
 use crate::target::SqlStatement;
 use mysql::Value;
 
-pub(crate) fn validate_rows_have_primary_keys(
+pub(crate) fn validate_rows_have_primary_key_values(
     table: &RowTableMap,
     rows: &[RowImage],
     coordinate: &BinlogCoordinate,
 ) -> RowResult<()> {
+    if table.primary_key.is_empty() {
+        return Ok(());
+    }
     for row in rows {
         validate_row_has_primary_key(table, row, coordinate)?;
     }

@@ -14,7 +14,8 @@ metadata for the same id.
 The applier translates full row images into target DML:
 
 - `WriteRowsEvent` becomes a plain `INSERT` with every writable, non-generated
-  source column, including the source primary key.
+  source column. A primary key is included when present but is not required for
+  INSERT.
 - `UpdateRowsEvent` uses the after image for assignments. When the primary key
   changes, the statement assigns every writable, non-generated after-image
   column and predicates on every before-image primary-key column. When it does
@@ -78,9 +79,10 @@ missing-FK parent insertion. It neither reads nor
 writes conflict-ledger evidence; explicit broad source-authoritative convergence
 remains the staged `sync` operation.
 
-Primary-key values are extracted from the table map's primary-key columns. A row
-event with no table map, no primary key, or a missing primary-key value fails
-before reaching the target.
+Updates and deletes use primary-key values from the table map. A row event with
+no table map fails before reaching the target; UPDATE and DELETE also fail when
+primary-key metadata or required key values are missing. INSERT can apply to a
+keyless table.
 
 ## Error Context
 

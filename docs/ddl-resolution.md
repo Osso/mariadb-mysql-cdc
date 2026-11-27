@@ -174,6 +174,25 @@ The basic DDL matrix is the source of truth for current capability and proof.
 Unsupported CREATE statements remain `translation_pending`; their journal row,
 coordinate, and checkpoint must not be edited manually.
 
+### Row-binlog `CREATE TABLE ... SELECT` recovery
+
+MariaDB row-format binlogs can represent `CREATE TABLE ... SELECT` as a plain
+schema-only `CREATE TABLE` Query event, followed by `Write_rows` events for the
+copied rows. The translator admits the plain Query event through the shared
+CREATE AST and normal pending-row promotion path; it does not parse or execute
+the original SELECT. It requires the destination table to be absent in the
+fenced target pre-state and emits deterministic MySQL SQL from modeled columns.
+
+The bounded parser requires an ordinary unqualified table name and supported
+column definitions/options. It rejects `TEMPORARY`, `LIKE`, partitioning, and
+unmodeled clauses. A primary key is optional. Row INSERT events can apply to a
+keyless table; UPDATE and DELETE still require primary-key identity. The existing
+`translation_pending` row is promoted once, generated SQL executes, target
+metadata is checked, and the journal/checkpoint transition is atomic. Following
+row events then use the normal row applier. The replay tests cover the reported
+two-column event shape, target collision, unsupported partitioning, and a
+following keyless insert; they do not prove a live production recovery.
+
 ### Curated-strip persisted-pending replay harnesses
 
 `curated-strip-create-pending-replay` and

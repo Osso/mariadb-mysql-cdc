@@ -149,7 +149,6 @@ fn validate_definitions(
         .map(|constraint| constraint.name.to_ascii_lowercase())
         .collect::<BTreeSet<_>>();
     if columns.is_empty()
-        || primary.is_empty()
         || names.len() != columns.len()
         || index_names.len() != indexes.len()
         || check_names.len() != check_constraints.len()
@@ -375,6 +374,9 @@ impl Parser {
     }
 
     fn table_options(&mut self) -> Result<(Option<String>, Option<String>), String> {
+        if self.position == self.tokens.len() {
+            return Ok((None, None));
+        }
         for keyword in ["ENGINE", "=", "InnoDB"] {
             self.keyword(keyword)?;
         }
@@ -898,6 +900,16 @@ mod tests {
                 "{definition}"
             );
         }
+    }
+
+    #[test]
+    fn ctas_create_without_primary_key_accepts_mapped_columns() {
+        let sql = "CREATE TABLE `artists_total_projects_bak_20261127` (\n  `id` mediumint(8) unsigned NOT NULL DEFAULT 0,\n  `total_projects` mediumint(3) unsigned NOT NULL DEFAULT 0\n)";
+        let ast = parse(sql).expect("row-binlog CREATE TABLE definition");
+        assert!(ast.primary_key.is_empty());
+        assert_eq!(ast.columns[0].column_type, "mediumint unsigned");
+        assert_eq!(ast.columns[0].default_sql.as_deref(), Some("0"));
+        assert_eq!(ast.columns[1].column_type, "mediumint unsigned");
     }
 
     #[test]

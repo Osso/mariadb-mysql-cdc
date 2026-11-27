@@ -1187,6 +1187,132 @@ fn altered_assistant_reply_reports_create_remains_translation_pending() {
 }
 
 #[test]
+fn row_binlog_ctas_create_promotes_pending_creates_table_and_applies_following_rows() {
+    let operations = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let executor = TransactionRecordingExecutor::with_operations(operations.clone());
+    let mut applier = crate::row::RowApplier::new(executor);
+    let journal = RecordingDdlReplayJournal::with_operations(operations.clone());
+    *journal.status.borrow_mut() = Some(DdlReplayStatus::TranslationPending);
+    let semantic_inventory = RecordingSemanticInventory {
+        absent_target_create_evidence: true,
+        ..RecordingSemanticInventory::default()
+    };
+    let resolver = FixtureSchemaResolver;
+    let mut state = StructuredEventState::new(Some("globalcomix".to_string()));
+    let mut current_file = "mysqld-bin.003642".to_string();
+    let mut transaction = TargetTransaction::default();
+    let event = BinlogEvent::QueryEvent(QueryEvent {
+        thread_id: 1,
+        duration: 0,
+        error_code: 0,
+        status_variables: Vec::new(),
+        database_name: "globalcomix".to_string(),
+        sql_statement: "CREATE TABLE `artists_total_projects_bak_20261127` (\n  `id` mediumint(8) unsigned NOT NULL DEFAULT 0,\n  `total_projects` mediumint(3) unsigned NOT NULL DEFAULT 0\n)".into(),
+    });
+    let header = EventHeader {
+        timestamp: 0,
+        event_type: 2,
+        server_id: 3,
+        event_length: 237,
+        next_event_position: 241_148_243,
+        event_flags: 0,
+    };
+    let mut context = StreamEventContext {
+        schema_resolver: &resolver,
+        state: &mut state,
+        target_transaction: &mut transaction,
+        checkpoint_store: Some(&NoopCheckpointStore),
+        transaction_checkpoint_table: Some("cdc.stream_checkpoint"),
+        transaction_checkpoint_name: Some("stream-binlog:test-source"),
+        current_file: &mut current_file,
+        group_config: TargetTransactionGroupConfig::default(),
+    };
+
+    let outcome = handle_ddl_event(
+        &mut applier,
+        &journal,
+        &semantic_inventory,
+        "production-source",
+        &mut context,
+        &header,
+        &event,
+    )
+    .expect("row-binlog CREATE TABLE replay")
+    .expect("row-binlog CREATE TABLE outcome");
+
+    assert_eq!(
+        outcome.resume_coordinate,
+        Some(BinlogCoordinate {
+            file: "mysqld-bin.003642".into(),
+            position: 241_148_243,
+        })
+    );
+    assert_eq!(
+        journal
+            .evidence
+            .borrow()
+            .as_ref()
+            .and_then(|evidence| evidence.generated_sql.as_deref()),
+        Some(
+            "CREATE TABLE `artists_total_projects_bak_20261127` (`id` MEDIUMINT UNSIGNED NOT NULL DEFAULT 0, `total_projects` MEDIUMINT UNSIGNED NOT NULL DEFAULT 0) ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+        )
+    );
+    assert_eq!(
+        operations.borrow().as_slice(),
+        &[
+            "PROMOTE",
+            "EXEC",
+            "APPLIED",
+            "BEGIN",
+            "LOCK_CHECKPOINT",
+            "EXEC",
+            "CHECKPOINT",
+            "COMMIT"
+        ]
+    );
+
+    applier.apply_table_map(crate::row::TableMapEvent {
+        coordinate: BinlogCoordinate {
+            file: "mysqld-bin.003642".into(),
+            position: 241_148_408,
+        },
+        table: crate::row::RowTableMap {
+            table_id: 1650,
+            schema: "globalcomix".into(),
+            table: "artists_total_projects_bak_20261127".into(),
+            columns: vec!["id".into(), "total_projects".into()],
+            primary_key: Vec::new(),
+            generated_columns: Vec::new(),
+            signed_columns: Vec::new(),
+            enum_columns: Default::default(),
+            set_columns: Default::default(),
+        },
+    });
+    let row = std::collections::BTreeMap::from([
+        ("id".into(), mysql::Value::Int(1)),
+        ("total_projects".into(), mysql::Value::Int(2)),
+    ]);
+    applier
+        .apply_write_rows(&crate::row::WriteRowsEvent {
+            coordinate: BinlogCoordinate {
+                file: "mysqld-bin.003642".into(),
+                position: 241_148_500,
+            },
+            table_id: 1650,
+            rows: vec![row],
+        })
+        .expect("following Write_rows event applies");
+    assert_eq!(operations.borrow().last(), Some(&"EXEC"));
+}
+
+#[test]
+fn ctas_unsupported_partition_clause_stays_translation_pending() {
+    assert_translation_pending_without_execution(
+        "CREATE TABLE accounts (id BIGINT NOT NULL) ENGINE=InnoDB PARTITION BY HASH (id) PARTITIONS 2",
+    );
+}
+
+#[test]
 fn fixture_create_table_executes_evidence_sql_and_checkpoints_once() {
     let operations = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let executor = TransactionRecordingExecutor::with_operations(operations.clone());
@@ -1264,7 +1390,7 @@ fn fixture_create_table_executes_evidence_sql_and_checkpoints_once() {
 }
 
 #[test]
-fn fixture_create_table_rejects_present_target_without_execution_or_checkpoint() {
+fn row_binlog_ctas_create_rejects_present_target_without_execution_or_checkpoint() {
     let executor = TransactionRecordingExecutor::default();
     let mut applier = crate::row::RowApplier::new(executor);
     let journal = RecordingDdlReplayJournal::default();
