@@ -324,7 +324,7 @@ fn string_column_length(metadata: u16) -> u16 {
     if encoded_type & 0x30 == 0x30 {
         return encoded_length;
     }
-    encoded_length | (((u16::from(encoded_type & 0x30) ^ 0x30) << 4) as u16)
+    encoded_length | ((u16::from(encoded_type & 0x30) ^ 0x30) << 4)
 }
 
 fn table_map_metadata_is_valid(code: u8, metadata: u16) -> bool {
@@ -333,7 +333,7 @@ fn table_map_metadata_is_valid(code: u8, metadata: u16) -> bool {
         4 | 5 => metadata <= 31,
         15 | 253 | 254 => metadata > 0,
         16 => (1..=64).contains(&metadata),
-        17 | 18 | 19 => metadata <= 6,
+        17..=19 => metadata <= 6,
         245 | 249..=252 | 255 => (1..=4).contains(&metadata),
         246 => {
             let precision = metadata & 0xff;
