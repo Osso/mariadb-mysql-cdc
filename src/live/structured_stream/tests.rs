@@ -349,7 +349,10 @@ impl super::super::ddl_semantics::DdlSemanticInventory for RecordingSemanticInve
             return Ok(self.evidence.clone());
         }
         if self.present_target_create_evidence || self.absent_target_create_evidence {
-            let operation = super::super::ddl_semantics::parse_ddl_operation(sql)?;
+            let operation = super::super::ddl_semantics::parse_replicated_ctas_operation_with_mode(
+                sql,
+                super::super::query_charset_context::SourceSqlMode(None),
+            )?;
             let tables = if self.present_target_create_evidence {
                 vec![crate::inventory::TableInventory {
                     name: operation.primary_object.clone(),
