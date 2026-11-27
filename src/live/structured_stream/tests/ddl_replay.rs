@@ -2016,6 +2016,18 @@ fn qualified_ddl_with_different_default_database_routes_to_translation_pending()
     assert!(manual.is_some());
 }
 
+struct ClearsAbsentCtasTargetOnCreate<'a>(&'a RecordingSemanticInventory);
+
+impl TargetExecutor for ClearsAbsentCtasTargetOnCreate<'_> {
+    fn execute(
+        &self,
+        _statement: &crate::target::SqlStatement,
+    ) -> Result<(), crate::target::TargetExecuteError> {
+        self.0.observed_state_override.replace(None);
+        Ok(())
+    }
+}
+
 fn replay_replicated_ctas_fixture(
     applier: &mut crate::row::RowApplier<TransactionRecordingExecutor>,
     journal: &RecordingDdlReplayJournal,
@@ -2431,6 +2443,18 @@ fn keyed_replicated_ctas_create_failure_stays_prepared_and_retries_at_xid() {
     assert_eq!(journal.status.borrow().unwrap(), DdlReplayStatus::Prepared);
     assert_eq!(journal.evidence.borrow().as_ref(), Some(&recorded));
     assert_eq!(journal.operations.borrow().as_slice(), &["PROMOTE"]);
+    semantic_inventory
+        .observed_state_override
+        .replace(Some(recorded.pre_state.clone()));
+    super::super::init::prepare_or_resume_replicated_ctas_table(
+        &ClearsAbsentCtasTargetOnCreate(&semantic_inventory),
+        &journal,
+        &semantic_inventory,
+        &ddl,
+        &query_event,
+    )
+    .expect("retry CREATE for an absent target after the failure clears");
+    assert_eq!(journal.status.borrow().unwrap(), DdlReplayStatus::Applied);
 
     let group = parse_replicated_create_group(&ddl, replicated_ctas_group_events())
         .expect("valid keyed CTAS group");
