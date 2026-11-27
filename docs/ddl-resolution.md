@@ -106,9 +106,9 @@ expected target definition. If the process restarts before the row transaction
 commits, require that exact definition and an empty target table, then replay
 the buffered inserts. Apply the rows and journal-to-checkpoint transition in
 the target transaction; persist the source checkpoint only at the group's XID
-end. A target CREATE error changes the journal from `prepared` to `blocked`
-without changing its evidence, then returns a DDL-blocked error and retains the
-barrier.
+end. A target CREATE error leaves the journal `prepared` with unchanged
+evidence and returns an error. On restart, an absent target is retried; an exact
+empty table matching the expected post-state resumes row replay.
 
 For a validated keyless CREATE, record source-only evidence with
 `generated_sql = NULL`, and require the target table to be absent in the

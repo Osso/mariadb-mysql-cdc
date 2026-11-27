@@ -477,7 +477,29 @@ where
                 .mark_applied(ddl_event)
                 .map_err(ApplyBinlogError::Statement)?;
         }
-        DdlReplayStatus::Prepared | DdlReplayStatus::Blocked => {
+        DdlReplayStatus::Prepared => {
+            let recorded = journal
+                .read_evidence(ddl_event)
+                .map_err(ApplyBinlogError::Statement)?
+                .ok_or_else(|| {
+                    ApplyBinlogError::Statement("replicated CTAS evidence is missing".into())
+                })?;
+            if recorded == evidence {
+                verify_source_only_keyless_ctas(journal, semantic_inventory, ddl_event, &evidence)?;
+                journal
+                    .mark_applied(ddl_event)
+                    .map_err(ApplyBinlogError::Statement)?;
+            } else {
+                recover_old_keyless_ctas(
+                    journal,
+                    semantic_inventory,
+                    ddl_event,
+                    &evidence,
+                    status,
+                )?;
+            }
+        }
+        DdlReplayStatus::Blocked => {
             recover_old_keyless_ctas(journal, semantic_inventory, ddl_event, &evidence, status)?;
         }
         DdlReplayStatus::Applied => {
@@ -544,9 +566,9 @@ where
         .read_evidence(ddl_event)
         .map_err(ApplyBinlogError::Statement)?
         .ok_or_else(|| ApplyBinlogError::Statement("replicated CTAS evidence is missing".into()))?;
-    if recorded.generated_sql.is_some()
+    if recorded != *source_only_evidence
+        || recorded.generated_sql.is_some()
         || recorded.pre_state != recorded.expected_post_state
-        || recorded.transformation_version != source_only_evidence.transformation_version
     {
         return Err(ApplyBinlogError::DdlBlocked(
             "keyless CTAS journal evidence is not a source-only absent-target record".into(),
@@ -747,14 +769,8 @@ where
         sql: target_sql,
         params: Vec::new(),
     }) {
-        journal.mark_blocked(ddl_event).map_err(|journal_error| {
-            ApplyBinlogError::DdlBlocked(format!(
-                "replicated CTAS target CREATE failed at {}:{} and the prepared barrier could not be marked blocked: {journal_error}; target error: {error}",
-                ddl_event.binlog_file, ddl_event.event_start_position
-            ))
-        })?;
         return Err(ApplyBinlogError::DdlBlocked(format!(
-            "replicated CTAS target CREATE failed at {}:{}; prepared evidence was retained and the barrier is blocked: {error}",
+            "replicated CTAS target CREATE failed at {}:{}; prepared evidence remains replayable: {error}",
             ddl_event.binlog_file, ddl_event.event_start_position
         )));
     }
