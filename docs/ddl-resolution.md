@@ -106,8 +106,9 @@ expected target definition. If the process restarts before the row transaction
 commits, require that exact definition and an empty target table, then replay
 the buffered inserts. Apply the rows and journal-to-checkpoint transition in
 the target transaction; persist the source checkpoint only at the group's XID
-end. A CREATE target error leaves the prepared barrier unresolved and returns a
-DDL-blocked error instead of restarting the stream.
+end. A target CREATE error changes the journal from `prepared` to `blocked`
+without changing its evidence, then returns a DDL-blocked error and retains the
+barrier.
 
 For a validated keyless CREATE, record source-only evidence with
 `generated_sql = NULL`, and require the target table to be absent in the
@@ -118,13 +119,17 @@ table exclusion: a later row event for that absent table reaches normal row
 application and fails as a target error. Keyless UPDATE/DELETE handling remains
 blocked by the existing group validator.
 
-Prepared keyless CTAS evidence written by the old image contains generated SQL.
-The journal update guard makes all evidence immutable after `prepared`, and the
-current journal API has no guarded prepared-to-prepared evidence replacement.
-Such a row remains blocked without changing its evidence or checkpoint. Safe
-automatic recovery requires a journal guard/API change that conditionally
-replaces the exact old prepared evidence with source-only evidence after proving
-the target is absent; do not edit the journal by hand.
+A replay can recover a keyless CTAS row prepared by an older image, whose
+`generated_sql` contains a translated CREATE. It must match the full journal
+identity, raw SQL, and positions; the saved SQL must parse as a keyless CREATE
+for the same table; and the target must still match the recorded absent
+pre-state. Recovery changes `prepared` to `blocked` with the old evidence
+unchanged when needed, then changes `blocked` to `applied` with source-only
+evidence (`generated_sql = NULL`, absent pre-state and expected post-state).
+The normal XID transaction changes `applied` to `checkpointed` and saves the
+checkpoint at the XID end atomically. Any identity, evidence, or target mismatch
+fails closed and keeps the barrier. This uses the existing journal guard; do not
+edit the journal or checkpoint by hand.
 
 ### Approved source-only CREATE group
 

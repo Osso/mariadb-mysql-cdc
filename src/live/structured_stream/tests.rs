@@ -284,6 +284,7 @@ struct RecordingSemanticInventory {
     absent_target_create_evidence: bool,
     target_row_count: u64,
     create_observed_state: std::cell::RefCell<Option<String>>,
+    observed_state_override: std::cell::RefCell<Option<String>>,
 }
 
 impl Default for RecordingSemanticInventory {
@@ -304,6 +305,7 @@ impl Default for RecordingSemanticInventory {
             absent_target_create_evidence: false,
             target_row_count: 0,
             create_observed_state: std::cell::RefCell::new(None),
+            observed_state_override: std::cell::RefCell::new(None),
         }
     }
 }
@@ -410,6 +412,9 @@ impl super::super::ddl_semantics::DdlSemanticInventory for RecordingSemanticInve
     }
 
     fn observe_target_state(&self, _sql: &str) -> Result<String, String> {
+        if let Some(observed) = self.observed_state_override.borrow().as_ref() {
+            return Ok(observed.clone());
+        }
         Ok(self
             .create_observed_state
             .borrow()

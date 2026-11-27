@@ -62,12 +62,16 @@ allowlist.
       the CREATE Query or Table_map position.
 
 Focused behavioral tests in `src/live/structured_stream/tests/ddl_replay.rs`
-cover keyed replay, keyless source-only resolution, XID checkpoint placement,
-restart after CREATE, a non-empty restart target, and target-present/extra-table
-rejection. A keyless prepared row from the old image remains blocked because the
-journal update guard and API do not support guarded evidence replacement; no
-manual journal edit is allowed. These tests use recording target services; they
-do not claim a live database replay.
+cover keyed replay, fresh keyless source-only resolution, recovery of prepared
+and blocked keyless rows from the old image, evidence-mismatch rejection, XID
+checkpoint placement, restart after CREATE, a non-empty restart target, and
+target-present/extra-table rejection. Old evidence is accepted only when its
+translated SQL is a keyless CREATE for the same table and the target still
+matches its recorded absent pre-state. Recovery uses the existing guard:
+`prepared -> blocked` preserves old evidence, `blocked -> applied` writes
+source-only evidence, and `applied -> checkpointed` shares the XID checkpoint
+transaction. Mismatches fail closed; no manual journal edit is allowed. These
+tests use recording target services; they do not claim a live database replay.
 
 ### One approved source-only CREATE group
 

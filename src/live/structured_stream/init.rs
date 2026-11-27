@@ -473,39 +473,15 @@ where
             journal
                 .prepare(ddl_event, &evidence)
                 .map_err(ApplyBinlogError::Statement)?;
-        }
-        DdlReplayStatus::Prepared | DdlReplayStatus::Applied => {
-            let recorded = journal
-                .read_evidence(ddl_event)
-                .map_err(ApplyBinlogError::Statement)?
-                .ok_or_else(|| {
-                    ApplyBinlogError::Statement("replicated CTAS evidence is missing".into())
-                })?;
-            if status == DdlReplayStatus::Prepared && recorded.generated_sql.is_some() {
-                return Err(ApplyBinlogError::DdlBlocked(
-                    "prepared keyless CTAS evidence cannot be changed to source-only: the journal update guard makes prepared evidence immutable; upgrade the journal guard and add an exact-evidence prepared-to-prepared transition before replay".into(),
-                ));
-            }
-            if recorded.generated_sql.is_some()
-                || recorded.pre_state != recorded.expected_post_state
-                || recorded.transformation_version != evidence.transformation_version
-            {
-                return Err(ApplyBinlogError::DdlBlocked(
-                    "keyless CTAS journal evidence is not a source-only absent-target record"
-                        .into(),
-                ));
-            }
-            let observed = semantic_inventory
-                .observe_target_state_with_evidence(&ddl_event.raw_sql, &recorded)
+            journal
+                .mark_applied(ddl_event)
                 .map_err(ApplyBinlogError::Statement)?;
-            if observed != recorded.pre_state {
-                journal
-                    .mark_blocked(ddl_event)
-                    .map_err(ApplyBinlogError::Statement)?;
-                return Err(ApplyBinlogError::DdlBlocked(
-                    "source-only keyless CTAS target is not absent as recorded".into(),
-                ));
-            }
+        }
+        DdlReplayStatus::Prepared | DdlReplayStatus::Blocked => {
+            recover_old_keyless_ctas(journal, semantic_inventory, ddl_event, &evidence, status)?;
+        }
+        DdlReplayStatus::Applied => {
+            verify_source_only_keyless_ctas(journal, semantic_inventory, ddl_event, &evidence)?;
         }
         _ => {
             return Err(ApplyBinlogError::DdlBlocked(format!(
@@ -516,12 +492,125 @@ where
             )));
         }
     }
-    if status != DdlReplayStatus::Applied {
+    Ok(())
+}
+
+fn recover_old_keyless_ctas<J, S>(
+    journal: &J,
+    semantic_inventory: &S,
+    ddl_event: &DdlEvent,
+    source_only_evidence: &crate::live::ddl_semantics::DdlSemanticEvidence,
+    status: DdlReplayStatus,
+) -> Result<(), ApplyBinlogError>
+where
+    J: DdlReplayJournal,
+    S: DdlSemanticInventory,
+{
+    let recorded = journal
+        .read_evidence(ddl_event)
+        .map_err(ApplyBinlogError::Statement)?
+        .ok_or_else(|| ApplyBinlogError::Statement("replicated CTAS evidence is missing".into()))?;
+    ensure_old_keyless_ctas_evidence(ddl_event, &recorded)?;
+    let observed = semantic_inventory
+        .observe_target_state_with_evidence(&ddl_event.raw_sql, &recorded)
+        .map_err(ApplyBinlogError::Statement)?;
+    if observed != recorded.pre_state {
+        return Err(ApplyBinlogError::DdlBlocked(
+            "old keyless CTAS target is present or differs from its recorded absent pre-state"
+                .into(),
+        ));
+    }
+    if status == DdlReplayStatus::Prepared {
         journal
-            .mark_applied(ddl_event)
+            .mark_blocked(ddl_event)
             .map_err(ApplyBinlogError::Statement)?;
     }
+    journal
+        .recover_blocked(ddl_event, source_only_evidence)
+        .map_err(ApplyBinlogError::Statement)
+}
+
+fn verify_source_only_keyless_ctas<J, S>(
+    journal: &J,
+    semantic_inventory: &S,
+    ddl_event: &DdlEvent,
+    source_only_evidence: &crate::live::ddl_semantics::DdlSemanticEvidence,
+) -> Result<(), ApplyBinlogError>
+where
+    J: DdlReplayJournal,
+    S: DdlSemanticInventory,
+{
+    let recorded = journal
+        .read_evidence(ddl_event)
+        .map_err(ApplyBinlogError::Statement)?
+        .ok_or_else(|| ApplyBinlogError::Statement("replicated CTAS evidence is missing".into()))?;
+    if recorded.generated_sql.is_some()
+        || recorded.pre_state != recorded.expected_post_state
+        || recorded.transformation_version != source_only_evidence.transformation_version
+    {
+        return Err(ApplyBinlogError::DdlBlocked(
+            "keyless CTAS journal evidence is not a source-only absent-target record".into(),
+        ));
+    }
+    let observed = semantic_inventory
+        .observe_target_state_with_evidence(&ddl_event.raw_sql, &recorded)
+        .map_err(ApplyBinlogError::Statement)?;
+    if observed != recorded.pre_state {
+        return Err(ApplyBinlogError::DdlBlocked(
+            "source-only keyless CTAS target is not absent as recorded".into(),
+        ));
+    }
     Ok(())
+}
+
+fn ensure_old_keyless_ctas_evidence(
+    ddl_event: &DdlEvent,
+    evidence: &crate::live::ddl_semantics::DdlSemanticEvidence,
+) -> Result<(), ApplyBinlogError> {
+    let generated_sql = evidence.generated_sql.as_deref().ok_or_else(|| {
+        ApplyBinlogError::DdlBlocked("old keyless CTAS generated SQL is missing".into())
+    })?;
+    let (source_table, source_is_keyless) = parse_keyless_ctas_create(&ddl_event.raw_sql, false)?;
+    let (generated_table, generated_is_keyless) = parse_keyless_ctas_create(generated_sql, true)?;
+    if source_table != generated_table || !source_is_keyless || !generated_is_keyless {
+        return Err(ApplyBinlogError::DdlBlocked(
+            "old prepared CTAS evidence does not describe this keyless table".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_keyless_ctas_create(
+    sql: &str,
+    translated: bool,
+) -> Result<(String, bool), ApplyBinlogError> {
+    let sql = if translated {
+        match sql.rsplit_once(") ENGINE=") {
+            Some((definition, options)) if options.starts_with("InnoDB") => {
+                format!("{definition})")
+            }
+            Some(_) => {
+                return Err(ApplyBinlogError::DdlBlocked(
+                    "old keyless CTAS generated SQL has unsupported table options".into(),
+                ));
+            }
+            None => sql.to_owned(),
+        }
+    } else {
+        sql.to_owned()
+    };
+    let operation = super::super::ddl_semantics::parse_replicated_ctas_operation_with_mode(
+        &sql,
+        super::super::query_charset_context::SourceSqlMode(None),
+    )
+    .map_err(|error| {
+        ApplyBinlogError::DdlBlocked(format!("old keyless CTAS CREATE is invalid: {error}"))
+    })?;
+    let is_keyless = operation
+        .create_table_ast
+        .as_ref()
+        .is_some_and(|create_table| create_table.primary_key.is_empty());
+    Ok((operation.primary_object, is_keyless))
 }
 
 pub(super) fn prepare_or_resume_replicated_ctas_table<E, J, S>(
@@ -654,17 +743,21 @@ where
             .prepare(ddl_event, &evidence)
             .map_err(ApplyBinlogError::Statement)?;
     }
-    executor
-        .execute(&crate::target::SqlStatement {
-            sql: target_sql,
-            params: Vec::new(),
-        })
-        .map_err(|error| {
+    if let Err(error) = executor.execute(&crate::target::SqlStatement {
+        sql: target_sql,
+        params: Vec::new(),
+    }) {
+        journal.mark_blocked(ddl_event).map_err(|journal_error| {
             ApplyBinlogError::DdlBlocked(format!(
-                "replicated CTAS target CREATE failed at {}:{}; prepared barrier remains unresolved: {error}",
+                "replicated CTAS target CREATE failed at {}:{} and the prepared barrier could not be marked blocked: {journal_error}; target error: {error}",
                 ddl_event.binlog_file, ddl_event.event_start_position
             ))
         })?;
+        return Err(ApplyBinlogError::DdlBlocked(format!(
+            "replicated CTAS target CREATE failed at {}:{}; prepared evidence was retained and the barrier is blocked: {error}",
+            ddl_event.binlog_file, ddl_event.event_start_position
+        )));
+    }
     verify_automatic_ddl_postcondition(semantic_inventory, journal, ddl_event, &evidence)?;
     journal
         .mark_applied(ddl_event)
