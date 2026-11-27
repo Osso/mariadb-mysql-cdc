@@ -422,6 +422,37 @@ where
     }
 }
 
+pub(super) fn capture_replicated_ctas_ddl_evidence<S, J>(
+    semantic_inventory: &S,
+    journal: &J,
+    ddl_event: &DdlEvent,
+    event: &BinlogEvent,
+) -> Result<DdlSemanticEvidence, ApplyBinlogError>
+where
+    S: DdlSemanticInventory,
+    J: DdlReplayJournal,
+{
+    let status_variables = match event {
+        BinlogEvent::QueryEvent(query) => query.status_variables.as_slice(),
+        _ => &[],
+    };
+    match semantic_inventory.capture_replicated_ctas_evidence(
+        &ddl_event.raw_sql,
+        &ddl_event.binlog_file,
+        ddl_event.event_end_position,
+        status_variables,
+    ) {
+        Ok(evidence) => Ok(evidence),
+        Err(error) => {
+            ensure_translation_pending(journal, ddl_event)?;
+            Err(ApplyBinlogError::DdlBlocked(format!(
+                "replicated CTAS transformation evidence unavailable at {}:{}: {error}",
+                ddl_event.binlog_file, ddl_event.event_start_position
+            )))
+        }
+    }
+}
+
 pub(super) fn verify_automatic_ddl_postcondition<S, J>(
     semantic_inventory: &S,
     journal: &J,

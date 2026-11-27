@@ -83,14 +83,19 @@ absent or mismatched approval does not change journal state.
 ### Automatic replicated `CREATE TABLE ... SELECT` group
 
 This path needs no operator approval and writes the materialized source rows to
-the target. It accepts only a modeled, unqualified `CREATE TABLE` definition
-for the configured source schema, a destination absent from the fenced target
+the target. It uses a CTAS-only CREATE parser surface for one modeled,
+unqualified `CREATE TABLE` definition in the configured source schema. That
+surface permits the observed keyless definition with no table-options tail;
+the shared standalone CREATE grammar still requires its modeled primary key
+and `ENGINE=InnoDB` tail. The target destination must be absent from the fenced target
 pre-state, one matching `Table_map`, inserts for that table only, and the
 physical XID that ends the group. Validate every event, table identity, column
 type family, nullability, per-type metadata, row-cell type, flag, and boundary
 before target DDL or row changes. A `CHAR`/`VARCHAR` column needs an explicit
 source charset or collation so the table-map byte width can be proven; otherwise
-block the group. Reject other table maps,
+block the group. Persist the CTAS parser marker and source SQL mode in evidence
+so restart observation and expected-state checks reparse the statement in the
+same CTAS-only mode. Reject other table maps,
 updates, deletes, unexpected events, malformed positions, and an XID that does
 not end the captured group. Never execute the source Query SQL; execute only the
 SQL produced by the DDL translator.

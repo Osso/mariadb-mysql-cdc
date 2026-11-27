@@ -991,6 +991,14 @@ fn unsupported_create_table_stays_translation_pending_without_target_or_checkpoi
 }
 
 #[test]
+fn standalone_keyless_no_options_create_stays_translation_pending_without_execution() {
+    assert_translation_pending_without_execution_with_error(
+        "CREATE TABLE `artists_total_projects_bak_20261127` (\n  `id` mediumint(8) unsigned NOT NULL DEFAULT 0,\n  `total_projects` mediumint(3) unsigned NOT NULL DEFAULT 0\n)",
+        None,
+    );
+}
+
+#[test]
 fn escaped_default_stays_pending_without_target_or_checkpoint_execution() {
     assert_translation_pending_without_execution(
         r"ALTER TABLE accounts ALTER COLUMN handle SET DEFAULT 'line\nbreak'",
@@ -998,6 +1006,13 @@ fn escaped_default_stays_pending_without_target_or_checkpoint_execution() {
 }
 
 fn assert_translation_pending_without_execution(sql: &str) {
+    assert_translation_pending_without_execution_with_error(sql, Some("translator unavailable"));
+}
+
+fn assert_translation_pending_without_execution_with_error(
+    sql: &str,
+    expected_error: Option<&str>,
+) {
     let executor = TransactionRecordingExecutor::default();
     let mut applier = crate::row::RowApplier::new(executor);
     let journal = RecordingDdlReplayJournal::default();
@@ -1039,12 +1054,11 @@ fn assert_translation_pending_without_execution(sql: &str) {
     )
     .expect_err("unsupported DDL must remain translation-pending");
 
-    assert!(
-        error
-            .to_string()
-            .to_ascii_lowercase()
-            .contains("translator unavailable")
-    );
+    if let Some(expected) = expected_error {
+        assert!(error.to_string().contains(expected));
+    } else {
+        assert!(!error.to_string().is_empty());
+    }
     assert_eq!(
         *journal.status.borrow(),
         Some(DdlReplayStatus::TranslationPending)

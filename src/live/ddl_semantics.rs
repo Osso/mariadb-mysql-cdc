@@ -72,6 +72,20 @@ pub trait DdlSemanticInventory {
     ) -> Result<DdlSemanticEvidence, String> {
         self.capture_evidence(sql, source_file, event_end_position)
     }
+    fn capture_replicated_ctas_evidence(
+        &self,
+        sql: &str,
+        source_file: &str,
+        event_end_position: u64,
+        status_variables: &[u8],
+    ) -> Result<DdlSemanticEvidence, String> {
+        self.capture_evidence_with_query_context(
+            sql,
+            source_file,
+            event_end_position,
+            status_variables,
+        )
+    }
 
     fn observe_target_state(&self, sql: &str) -> Result<String, String>;
     fn observe_target_state_with_evidence(
@@ -376,6 +390,17 @@ fn parse_semantic_operation_with_mode(
     parse_ddl_operation_with_mode(sql, mode)
 }
 
+pub(crate) fn parse_replicated_ctas_operation_with_mode(
+    sql: &str,
+    mode: SourceSqlMode,
+) -> Result<DdlOperation, String> {
+    let mut operation = parse_ddl_operation_with_mode(sql, mode)?;
+    let ast = transform::parse_replicated_ctas_create_table_with_mode(sql, mode)?;
+    operation.primary_object = ast.name.clone();
+    operation.create_table_ast = Some(ast);
+    Ok(operation)
+}
+
 fn capture_specialized_evidence(
     inventory: &LiveDdlSemanticInventory,
     sql: &str,
@@ -467,6 +492,28 @@ impl DdlSemanticInventory for LiveDdlSemanticInventory {
         Ok(evidence)
     }
 
+    fn capture_replicated_ctas_evidence(
+        &self,
+        sql: &str,
+        source_file: &str,
+        event_end_position: u64,
+        status_variables: &[u8],
+    ) -> Result<DdlSemanticEvidence, String> {
+        let context = decode_query_charset_context(status_variables)
+            .map_err(|error| format!("DDL SQL mode context: {error}"))?;
+        let mode = SourceSqlMode(context.sql_mode);
+        let operation = parse_replicated_ctas_operation_with_mode(sql, mode)?;
+        let mut evidence =
+            self.capture_query_evidence(sql, source_file, event_end_position, &operation, context)?;
+        record_source_sql_mode(&mut evidence, mode)?;
+        let mut ast: serde_json::Value = serde_json::from_str(&evidence.canonical_ast)
+            .map_err(|error| format!("CREATE evidence JSON: {error}"))?;
+        ast["replicated_ctas_create"] = serde_json::json!(true);
+        evidence.canonical_ast = serde_json::to_string(&ast)
+            .map_err(|error| format!("CREATE evidence JSON: {error}"))?;
+        Ok(evidence)
+    }
+
     fn observe_target_state(&self, sql: &str) -> Result<String, String> {
         let operation = parse_semantic_operation(sql)?;
         self.observe_operation(&operation)
@@ -478,7 +525,11 @@ impl DdlSemanticInventory for LiveDdlSemanticInventory {
         evidence: &DdlSemanticEvidence,
     ) -> Result<String, String> {
         let mode = source_mode_from_evidence(evidence)?;
-        let operation = parse_semantic_operation_with_mode(sql, mode)?;
+        let operation = if evidence_uses_replicated_ctas_create(evidence)? {
+            parse_replicated_ctas_operation_with_mode(sql, mode)?
+        } else {
+            parse_semantic_operation_with_mode(sql, mode)?
+        };
         self.observe_operation(&operation)
     }
 
@@ -500,7 +551,24 @@ impl DdlSemanticInventory for LiveDdlSemanticInventory {
         evidence: &DdlSemanticEvidence,
     ) -> Result<String, String> {
         let mode = source_mode_from_evidence(evidence)?;
-        self.expected_create_state(&parse_semantic_operation_with_mode(sql, mode)?)
+        let replicated_ctas = evidence_uses_replicated_ctas_create(evidence)?;
+        let operation = if replicated_ctas {
+            parse_replicated_ctas_operation_with_mode(sql, mode)?
+        } else {
+            parse_semantic_operation_with_mode(sql, mode)?
+        };
+        if replicated_ctas {
+            let ast = operation.create_table_ast.as_ref().ok_or_else(|| {
+                "replicated CTAS evidence lacks a modeled CREATE TABLE".to_string()
+            })?;
+            let defaults = replicated_ctas_defaults_from_evidence(evidence)?;
+            return canonical::expected_create_table_post_state(
+                ast,
+                &defaults,
+                &self.target_schema,
+            );
+        }
+        self.expected_create_state(&operation)
     }
 }
 
@@ -820,6 +888,34 @@ fn record_source_sql_mode(
     evidence.canonical_ast =
         serde_json::to_string(&ast).map_err(|error| format!("DDL evidence JSON: {error}"))?;
     Ok(())
+}
+
+fn replicated_ctas_defaults_from_evidence(
+    evidence: &DdlSemanticEvidence,
+) -> Result<crate::inventory::SchemaDefaults, String> {
+    let ast: serde_json::Value = serde_json::from_str(&evidence.canonical_ast)
+        .map_err(|error| format!("DDL evidence JSON: {error}"))?;
+    let defaults = ast
+        .get("inherited_database_defaults")
+        .ok_or_else(|| "replicated CTAS evidence lacks database defaults".to_string())?;
+    Ok(crate::inventory::SchemaDefaults {
+        character_set: defaults
+            .get("character_set")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| "replicated CTAS evidence has invalid database charset".to_string())?
+            .to_string(),
+        collation: defaults
+            .get("collation")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| "replicated CTAS evidence has invalid database collation".to_string())?
+            .to_string(),
+    })
+}
+
+fn evidence_uses_replicated_ctas_create(evidence: &DdlSemanticEvidence) -> Result<bool, String> {
+    let ast: serde_json::Value = serde_json::from_str(&evidence.canonical_ast)
+        .map_err(|error| format!("DDL evidence JSON: {error}"))?;
+    Ok(ast.get("replicated_ctas_create") == Some(&serde_json::Value::Bool(true)))
 }
 
 fn source_mode_from_evidence(evidence: &DdlSemanticEvidence) -> Result<SourceSqlMode, String> {

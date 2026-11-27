@@ -21,16 +21,28 @@ pub(super) struct ReplicatedCreateGroup {
     pub(super) annotation_bytes: u32,
 }
 
+#[cfg(test)]
 pub(super) fn parse_replicated_create_group(
     ddl: &DdlEvent,
     events: Vec<(EventHeader, BinlogEvent)>,
 ) -> Result<ReplicatedCreateGroup, String> {
-    let create_table = super::super::ddl_semantics::parse_ddl_operation_with_mode(
-        &ddl.raw_sql,
-        super::super::query_charset_context::SourceSqlMode(None),
-    )?
-    .create_table_ast
-    .ok_or_else(|| "CTAS group lacks a modeled CREATE TABLE AST".to_string())?;
+    parse_replicated_create_group_with_mode(ddl, &[], events)
+}
+
+pub(super) fn parse_replicated_create_group_with_mode(
+    ddl: &DdlEvent,
+    status_variables: &[u8],
+    events: Vec<(EventHeader, BinlogEvent)>,
+) -> Result<ReplicatedCreateGroup, String> {
+    let mode = super::super::query_charset_context::SourceSqlMode(
+        super::super::query_charset_context::decode_query_charset_context(status_variables)
+            .map_err(|error| error.to_string())?
+            .sql_mode,
+    );
+    let create_table =
+        super::super::ddl_semantics::parse_replicated_ctas_operation_with_mode(&ddl.raw_sql, mode)?
+            .create_table_ast
+            .ok_or_else(|| "CTAS group lacks a modeled CREATE TABLE AST".to_string())?;
     let table_name = create_table.name;
     let table_charset = create_table.character_set.or_else(|| {
         create_table

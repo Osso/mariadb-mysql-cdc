@@ -36,8 +36,9 @@ allowlist.
 ### Generic replicated CTAS group
 
 - [x] For a modeled, unqualified `CREATE TABLE` Query immediately after the
-      source GTID, collect and validate the complete row-binlog group before any
-      target change: optional omitted row annotation, one matching table map,
+      source GTID, use a CTAS-only CREATE parser surface, then collect and validate
+      the complete row-binlog group before any target change: optional omitted row
+      annotation, one matching table map,
       `Write_rows` events for that table only, and the XID at the exact group end.
       Require nonempty table-map type-family and nullability matches to the
       CREATE definition; validate per-type metadata and each row-cell type.
@@ -45,8 +46,12 @@ allowlist.
       Reject extra tables, updates, deletes, unexpected packets,
       invalid flags, and inconsistent physical positions.
 - [x] Require the destination table to be absent in the fenced target pre-state.
-      Execute only translator-generated MySQL DDL; do not execute source SQL.
-      Keyless inserts are allowed only through this CTAS group path.
+      The CTAS-only parser may admit the observed keyless CREATE with no table
+      options; the shared standalone CREATE grammar remains strict. Execute only
+      translator-generated MySQL DDL; do not execute source SQL. Keyless inserts
+      are allowed only through this CTAS group path.
+- [x] Persist the CTAS parser marker and source SQL mode in evidence. Resume
+      observation and expected-state checks must reparse in that same mode.
 - [x] After a crash following CREATE, require the exact journaled target
       definition and an empty table before replaying inserts. Block a divergent
       definition or non-empty table.

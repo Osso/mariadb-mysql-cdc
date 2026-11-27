@@ -203,16 +203,17 @@ fn replay_ctas_group_candidate<C: StreamCheckpointStore>(
         query,
         query_end,
     );
-    let parsed = match parse_replicated_create_group(&ddl_event, group) {
-        Ok(parsed) => parsed,
-        Err(reason) => {
-            park_ctas_group_barrier_for_event(runtime, checkpoint, &ddl_event)?;
-            return Err(ApplyBinlogError::DdlBlocked(format!(
-                "replicated CTAS group rejected at {}:{}: {reason}",
-                ddl_event.binlog_file, ddl_event.event_start_position
-            )));
-        }
-    };
+    let parsed =
+        match parse_replicated_create_group_with_mode(&ddl_event, &query.status_variables, group) {
+            Ok(parsed) => parsed,
+            Err(reason) => {
+                park_ctas_group_barrier_for_event(runtime, checkpoint, &ddl_event)?;
+                return Err(ApplyBinlogError::DdlBlocked(format!(
+                    "replicated CTAS group rejected at {}:{}: {reason}",
+                    ddl_event.binlog_file, ddl_event.event_start_position
+                )));
+            }
+        };
     replay_replicated_create_group(config, runtime, checkpoint, &ddl_event, event, parsed).map(Some)
 }
 
@@ -450,7 +451,7 @@ where
     let status = status.unwrap_or(DdlReplayStatus::TranslationPending);
     match status {
         DdlReplayStatus::TranslationPending => {
-            let evidence = capture_automatic_ddl_evidence(
+            let evidence = capture_replicated_ctas_ddl_evidence(
                 semantic_inventory,
                 journal,
                 ddl_event,
