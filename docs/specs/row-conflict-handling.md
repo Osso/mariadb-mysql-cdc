@@ -6,7 +6,7 @@ Native ROW/FULL streaming treats the MariaDB source as authoritative and the MyS
 
 ### Native inserts
 
-- [x] Build a plain `INSERT` containing every writable source column, including the source primary key.
+- [x] Build a plain `INSERT` containing every writable source column, including the source primary key when present; an INSERT does not require a primary key.
 - [x] Treat MySQL `1062` from a native ROW `INSERT` as idempotent success.
 - [x] Continue applying later statements in the same source transaction after an ignored INSERT `1062`.
 - [x] Leave any divergent preexisting target row for out-of-band source/target convergence; live replay does not replace it.
@@ -39,7 +39,7 @@ Native ROW/FULL streaming treats the MariaDB source as authoritative and the MyS
 
 - [x] Apply updates by every before-image primary-key column while assigning writable after-image values.
 - [x] Apply deletes by every before-image primary-key column.
-- [x] Fail before target execution when required table-map or primary-key data is missing.
+- [x] Fail before target execution when required table-map data is missing, or when UPDATE/DELETE lacks primary-key identity; keyless INSERT remains supported.
 
 ### Transaction execution
 
@@ -79,7 +79,7 @@ Native ROW/FULL streaming treats the MariaDB source as authoritative and the MyS
 ## Tests asserting this spec
 
 - `src/mysql_client/tests.rs`
-- `src/row/tests.rs`
+- `src/row/tests.rs` — verifies plain INSERT to a table without a primary key.
 - `src/live/structured_stream/tests/transaction.rs`
 - `tests/cdc_eventual_consistency.rs`
 - `scripts/cdc-integration-harness.py`

@@ -1608,14 +1608,16 @@ fn transform_fixture_create_table_ast(
         .iter()
         .map(render_create_column)
         .collect::<Vec<_>>();
-    definitions.push(format!(
-        "PRIMARY KEY ({})",
-        ast.primary_key
-            .iter()
-            .map(|column| quote_identifier(column))
-            .collect::<Vec<_>>()
-            .join(", ")
-    ));
+    if !ast.primary_key.is_empty() {
+        definitions.push(format!(
+            "PRIMARY KEY ({})",
+            ast.primary_key
+                .iter()
+                .map(|column| quote_identifier(column))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
     definitions.extend(ast.indexes.iter().map(render_create_index));
     definitions.extend(
         ast.check_constraints

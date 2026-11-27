@@ -35,6 +35,45 @@ fn applies_write_rows_as_independent_plain_inserts() {
 }
 
 #[test]
+fn ctas_write_rows_apply_to_table_without_primary_key() {
+    let mut applier = RowApplier::new(RecordingExecutor::default());
+    applier.apply_table_map(TableMapEvent {
+        coordinate: coordinate(100),
+        table: RowTableMap {
+            table_id: 11,
+            schema: "app".to_string(),
+            table: "artists_total_projects_bak_20261127".to_string(),
+            columns: vec!["id".to_string(), "total_projects".to_string()],
+            primary_key: Vec::new(),
+            generated_columns: Vec::new(),
+            signed_columns: Vec::new(),
+            enum_columns: BTreeMap::new(),
+            set_columns: BTreeMap::new(),
+        },
+    });
+    let event = WriteRowsEvent {
+        coordinate: coordinate(120),
+        table_id: 11,
+        rows: vec![BTreeMap::from([
+            ("id".to_string(), value("1")),
+            ("total_projects".to_string(), value("2")),
+        ])],
+    };
+
+    applier
+        .apply_write_rows(&event)
+        .expect("apply CTAS row event");
+
+    assert_eq!(
+        applier.executor().statements.borrow().as_slice(),
+        &[SqlStatement {
+            sql: "INSERT INTO `artists_total_projects_bak_20261127` (`id`, `total_projects`) VALUES (?, ?)".into(),
+            params: values(["1", "2"]),
+        }]
+    );
+}
+
+#[test]
 fn applies_update_rows_using_after_image_and_primary_key() {
     let applier = applier_with_accounts_table();
     let event = UpdateRowsEvent {

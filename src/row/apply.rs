@@ -4,7 +4,7 @@ use super::model::{
 };
 use super::sql::{
     build_delete_statement, build_insert_statement, build_update_statement, primary_key_values,
-    validate_row_has_primary_key, validate_rows_have_primary_keys,
+    validate_row_has_primary_key, validate_rows_have_primary_key_values,
 };
 use crate::probe::BinlogCoordinate;
 use crate::target::{
@@ -127,7 +127,7 @@ fn write_rows_input(event: &WriteRowsEvent) -> RowEventInput<'_, RowImage> {
         &event.coordinate,
         &event.rows,
         RowOperation::Insert,
-        validate_rows_have_primary_keys,
+        validate_rows_have_primary_key_values,
         insert_change,
     )
 }
@@ -165,9 +165,8 @@ fn no_preflight<R>(
 fn insert_change(
     table: &RowTableMap,
     row: &RowImage,
-    coordinate: &BinlogCoordinate,
+    _coordinate: &BinlogCoordinate,
 ) -> RowResult<Option<TargetRowChange>> {
-    primary_key_values(table, row, coordinate)?;
     Ok(Some(TargetRowChange {
         statement: build_insert_statement(table, row),
         kind: TargetRowChangeKind::Insert,
