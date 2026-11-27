@@ -142,7 +142,7 @@ fn take_ctas_annotation(
         .event_end_position
         .checked_add(u64::from(header.event_length))
         .ok_or_else(|| "CTAS annotation position overflow".to_string())?;
-    if u64::from(header.next_event_position) != expected_end {
+    if header.next_event_position != 0 && u64::from(header.next_event_position) != expected_end {
         return Err("CTAS annotation boundary is not contiguous with its Query".into());
     }
     Ok(Some((header, annotation)))
@@ -494,12 +494,6 @@ fn infer_ctas_annotation_bytes(
         u32::try_from(inferred_gap)
             .map_err(|_| "CTAS annotation boundary is too large".to_string())?
     };
-    let table_map_start = u64::from(table_map_header.next_event_position)
-        .checked_sub(u64::from(table_map_header.event_length))
-        .ok_or_else(|| "CTAS table-map start underflow".to_string())?;
-    if table_map_start.checked_sub(query_end) != Some(u64::from(annotation_bytes)) {
-        return Err("CTAS table-map start does not match the annotation boundary".into());
-    }
     if annotation_bytes > 0 && annotation_bytes < EVENT_HEADER_BYTES {
         return Err("CTAS annotation is shorter than an event header".into());
     }
@@ -507,7 +501,13 @@ fn infer_ctas_annotation_bytes(
 }
 
 fn validate_ctas_annotation(annotation: &str, table_name: &str) -> Result<(), String> {
-    let mut tokens = annotation.split_whitespace();
+    // The annotation is the client's statement text, so it can start with `--` comment lines.
+    let statement = annotation
+        .lines()
+        .skip_while(|line| line.trim().is_empty() || line.trim_start().starts_with("-- "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut tokens = statement.split_whitespace();
     let is_create_table = tokens
         .next()
         .is_some_and(|token| token.eq_ignore_ascii_case("CREATE"))
@@ -537,9 +537,8 @@ fn validate_group_header(header: &EventHeader, ddl: &DdlEvent) -> Result<(), Str
         || header.timestamp == 0
         || header.event_flags != 0
         || header.event_length < EVENT_HEADER_BYTES
-        || header.next_event_position == 0
     {
-        return Err("CTAS group event has unsafe identity, flags, length, or position".into());
+        return Err("CTAS group event has unsafe identity, flags, or length".into());
     }
     Ok(())
 }
@@ -672,6 +671,69 @@ mod tests {
         assert_eq!(parsed.annotation_bytes, 165);
         assert_eq!(parsed.xid_end, XID_END);
         assert_eq!(parsed.xid_header.next_event_position, XID_END);
+    }
+
+    /// Prod wire shape at mysqld-bin.003642: every event inside the group is zero-ended; only the XID
+    /// carries its physical end (241419023), and the Annotate_rows event is not sent.
+    fn prod_wire_group(write_lengths: &[u32]) -> Vec<(EventHeader, BinlogEvent)> {
+        let mut events = vec![(
+            header(86, 0),
+            table_map("artists_total_projects_bak_20261127", TABLE_ID),
+        )];
+        let mut end = 241_148_494u32;
+        for _ in write_lengths {
+            events.push((header(0, 0), write(TABLE_ID)));
+        }
+        for (index, length) in write_lengths.iter().enumerate() {
+            events[index + 1].0.event_length = *length;
+            end += length;
+            let BinlogEvent::WriteRowsEvent(write) = &mut events[index + 1].1 else {
+                unreachable!();
+            };
+            write.flags = u16::from(index + 1 == write_lengths.len());
+        }
+        events.push((header(31, end + 31), xid()));
+        events
+    }
+
+    #[test]
+    fn parses_prod_wire_group_with_zero_ended_inner_events() {
+        let parsed =
+            parse_replicated_create_group(&ddl_event(), prod_wire_group(&[8_209, 8_209, 254_080]))
+                .expect("prod-shaped replicated CTAS group");
+        assert_eq!(parsed.annotation_bytes, 165);
+        assert_eq!(parsed.writes.len(), 3);
+        assert_eq!(parsed.xid_end, 241_419_023);
+
+        // The omitted annotation must still be at least one event header long.
+        let mut short_gap = prod_wire_group(&[8_209, 8_209, 254_080]);
+        short_gap.last_mut().unwrap().0.next_event_position = 241_148_243 + 10 + 86 + 270_498 + 31;
+        assert!(parse_replicated_create_group(&ddl_event(), short_gap).is_err());
+
+        let mut early_xid = prod_wire_group(&[8_209, 8_209, 254_080]);
+        early_xid.last_mut().unwrap().0.next_event_position = 241_300_000;
+        assert!(parse_replicated_create_group(&ddl_event(), early_xid).is_err());
+
+        let mut flagged = prod_wire_group(&[8_209, 8_209, 254_080]);
+        flagged[1].0.event_flags = 1;
+        assert!(parse_replicated_create_group(&ddl_event(), flagged).is_err());
+    }
+
+    #[test]
+    fn accepts_visible_prod_annotation_with_leading_comment() {
+        let mut events = prod_wire_group(&[8_209, 8_209, 254_080]);
+        events.insert(
+            0,
+            (
+                header(165, 0),
+                BinlogEvent::RowsQueryEvent(RowsQueryEvent {
+                    query: "-- 1. Backup of the current counts (keeps the undo)\nCREATE TABLE artists_total_projects_bak_20261127 AS\nSELECT id, total_projects FROM artists".into(),
+                }),
+            ),
+        );
+        let parsed = parse_replicated_create_group(&ddl_event(), events)
+            .expect("visible annotation with a leading comment");
+        assert_eq!(parsed.annotation_bytes, 165);
     }
 
     fn visible_annotation_group() -> Vec<(EventHeader, BinlogEvent)> {
