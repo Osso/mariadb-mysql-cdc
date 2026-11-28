@@ -1637,14 +1637,20 @@ fn transform_fixture_create_table_ast(
     );
     definitions.extend(ast.foreign_keys.iter().map(render_create_foreign_key));
     let schema_defaults = render_create_schema_defaults(ast, defaults);
+    let comment = if ast.comment.is_empty() {
+        String::new()
+    } else {
+        format!(" COMMENT={}", quote_string_literal(&ast.comment))
+    };
     Ok(DdlTransformation {
         version: DDL_TRANSFORMATION_VERSION,
         target_sql: Some(format!(
-            "CREATE TABLE {} ({}) ENGINE={}{}",
+            "CREATE TABLE {} ({}) ENGINE={}{}{}",
             quote_identifier(&ast.name),
             definitions.join(", "),
             ast.engine,
             schema_defaults,
+            comment,
         )),
     })
 }

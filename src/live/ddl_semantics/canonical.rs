@@ -735,6 +735,9 @@ fn canonical_create_table_ast_value(ast: &ParsedCreateTableAst) -> serde_json::V
         "character_set": ast.character_set,
         "collation": ast.collation,
     });
+    if !ast.comment.is_empty() {
+        value["comment"] = json!(ast.comment);
+    }
     if !ast.foreign_keys.is_empty() {
         value["foreign_keys"] = json!(
             ast.foreign_keys

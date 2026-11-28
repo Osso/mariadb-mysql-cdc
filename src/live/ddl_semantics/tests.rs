@@ -1936,6 +1936,7 @@ fn create_enum_timestamp_ast() -> super::model::ParsedCreateTableAst {
         engine: "InnoDB".into(),
         character_set: Some("utf8mb4".into()),
         collation: Some("utf8mb4_unicode_ci".into()),
+        comment: String::new(),
     }
 }
 
@@ -4014,4 +4015,36 @@ fn reader_memory_guarded_alter_rejects_unmodeled_variants() {
         "(suggestions_started_at) USING HASH",
     );
     assert!(!supports_production_alter_table(&sql), "accepted {sql}");
+}
+
+#[test]
+fn production_create_table_with_table_comment_transforms_to_mysql8_sql() {
+    let inventory = LiveDdlSemanticInventory::new(
+        InventoryConfig::default(),
+        InventoryConfig::default(),
+        "globalcomix".to_string(),
+        "globalcomix".to_string(),
+    );
+    // mysqld-bin.003646:680323067, blocked the resync stream on 2026-11-28.
+    let source_sql = "CREATE TABLE IF NOT EXISTS `library_browsed_dismissals` (\n\
+    `user_id` int(11) unsigned NOT NULL,\n\
+    `comic_id` int(11) unsigned NOT NULL,\n\
+    `dismissed_at` datetime NOT NULL COMMENT 'Latest dismissal from Browsed',\n\
+    PRIMARY KEY (`user_id`, `comic_id`)\n\
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci\n\
+  COMMENT='Comics dismissed from the Library Browsed tab until read again'";
+    let expected_sql = "CREATE TABLE `library_browsed_dismissals` (`user_id` INT UNSIGNED NOT NULL, `comic_id` INT UNSIGNED NOT NULL, `dismissed_at` DATETIME NOT NULL COMMENT 'Latest dismissal from Browsed', PRIMARY KEY (`user_id`, `comic_id`)) ENGINE=InnoDB DEFAULT CHARACTER SET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='Comics dismissed from the Library Browsed tab until read again'";
+
+    for sql in [
+        source_sql.to_string(),
+        source_sql.replace("COMMENT='Comics", "COMMENT 'Comics"),
+    ] {
+        let transformation = inventory
+            .transform_sql(&sql)
+            .expect("CREATE TABLE with a table COMMENT must be translatable");
+        assert_eq!(transformation.version, DDL_TRANSFORMATION_VERSION);
+        assert_eq!(transformation.target_sql.as_deref(), Some(expected_sql));
+    }
+    let unsupported = source_sql.replace("read again'", "read again' ROW_FORMAT=DYNAMIC");
+    assert!(inventory.transform_sql(&unsupported).is_err());
 }

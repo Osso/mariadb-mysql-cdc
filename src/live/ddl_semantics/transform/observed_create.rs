@@ -114,6 +114,7 @@ fn parse_with_mode_and_ctas_surface(
     }
     parser.keyword(")")?;
     let (character_set, collation) = parser.table_options(allow_keyless_without_table_options)?;
+    let comment = parser.table_comment()?;
     if parser.at(";") {
         parser.keyword(";")?;
     }
@@ -148,6 +149,7 @@ fn parse_with_mode_and_ctas_surface(
         engine: "InnoDB".into(),
         character_set,
         collation,
+        comment,
     })
 }
 
@@ -513,13 +515,29 @@ impl Parser {
             return Ok(String::new());
         }
         self.keyword("COMMENT")?;
+        self.comment_literal(1024, "unmodeled observed CREATE column comment")
+    }
+
+    /// Consumes an optional final table option `COMMENT [=] '<literal>'`.
+    fn table_comment(&mut self) -> Result<String, String> {
+        if !self.at("COMMENT") {
+            return Ok(String::new());
+        }
+        self.keyword("COMMENT")?;
+        if self.at("=") {
+            self.keyword("=")?;
+        }
+        self.comment_literal(2048, "unmodeled observed CREATE table comment")
+    }
+
+    fn comment_literal(&mut self, max_len: usize, error: &str) -> Result<String, String> {
         self.keyword("<string>")?;
         let value = self.literals.next().ok_or("missing COMMENT literal")?;
         let printable = value
             .chars()
             .all(|character| (' '..='~').contains(&character) && character != '\'');
-        if value.is_empty() || value.len() > 1024 || !printable {
-            return Err("unmodeled observed CREATE column comment".into());
+        if value.is_empty() || value.len() > max_len || !printable {
+            return Err(error.into());
         }
         Ok(value)
     }

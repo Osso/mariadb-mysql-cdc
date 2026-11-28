@@ -129,6 +129,8 @@ pub struct ParsedCreateTableAst {
     pub engine: String,
     pub character_set: Option<String>,
     pub collation: Option<String>,
+    /// Table `COMMENT` option; empty when absent.
+    pub comment: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
