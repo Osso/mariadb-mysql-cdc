@@ -61,7 +61,7 @@ fn ctas_write_rows_apply_to_table_without_primary_key() {
     };
 
     applier
-        .apply_write_rows(&event)
+        .apply_ctas_write_rows(&event)
         .expect("apply CTAS row event");
 
     assert_eq!(
@@ -71,6 +71,35 @@ fn ctas_write_rows_apply_to_table_without_primary_key() {
             params: values(["1", "2"]),
         }]
     );
+}
+
+#[test]
+fn ordinary_write_rows_still_require_a_primary_key() {
+    let mut applier = RowApplier::new(RecordingExecutor::default());
+    applier.apply_table_map(TableMapEvent {
+        coordinate: coordinate(100),
+        table: RowTableMap {
+            table_id: 11,
+            schema: "app".to_string(),
+            table: "keyless".to_string(),
+            columns: vec!["id".to_string()],
+            primary_key: Vec::new(),
+            generated_columns: Vec::new(),
+            signed_columns: Vec::new(),
+            enum_columns: BTreeMap::new(),
+            set_columns: BTreeMap::new(),
+        },
+    });
+    let error = applier
+        .apply_write_rows(&WriteRowsEvent {
+            coordinate: coordinate(120),
+            table_id: 11,
+            rows: vec![BTreeMap::from([("id".to_string(), value("1"))])],
+        })
+        .expect_err("ordinary row replay keeps primary-key requirement");
+
+    assert!(error.to_string().contains("has no primary key"));
+    assert!(applier.executor().statements.borrow().is_empty());
 }
 
 #[test]

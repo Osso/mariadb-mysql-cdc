@@ -6,7 +6,7 @@ Native ROW/FULL streaming treats the MariaDB source as authoritative and the MyS
 
 ### Native inserts
 
-- [x] Build a plain `INSERT` containing every writable source column, including the source primary key when present; an INSERT does not require a primary key.
+- [x] Build a plain `INSERT` containing every writable source column. Ordinary live ROW inserts require primary-key metadata and values; only the fully validated replicated `CREATE TABLE ... SELECT` group may insert into its newly created keyless table.
 - [x] Treat MySQL `1062` from a native ROW `INSERT` as idempotent success.
 - [x] Continue applying later statements in the same source transaction after an ignored INSERT `1062`.
 - [x] Leave any divergent preexisting target row for out-of-band source/target convergence; live replay does not replace it.
@@ -39,7 +39,7 @@ Native ROW/FULL streaming treats the MariaDB source as authoritative and the MyS
 
 - [x] Apply updates by every before-image primary-key column while assigning writable after-image values.
 - [x] Apply deletes by every before-image primary-key column.
-- [x] Fail before target execution when required table-map data is missing, or when UPDATE/DELETE lacks primary-key identity; keyless INSERT remains supported.
+- [x] Fail before target execution when required table-map data is missing, or when any ordinary INSERT, UPDATE, or DELETE lacks primary-key identity. The replicated-CTAS group path has a separate keyless INSERT allowance.
 
 ### Transaction execution
 
@@ -79,7 +79,7 @@ Native ROW/FULL streaming treats the MariaDB source as authoritative and the MyS
 ## Tests asserting this spec
 
 - `src/mysql_client/tests.rs`
-- `src/row/tests.rs` — verifies plain INSERT to a table without a primary key.
+- `src/row/tests.rs` — verifies the CTAS-only keyless INSERT path and that ordinary INSERT still requires a primary key.
 - `src/live/structured_stream/tests/transaction.rs`
 - `tests/cdc_eventual_consistency.rs`
 - `scripts/cdc-integration-harness.py`

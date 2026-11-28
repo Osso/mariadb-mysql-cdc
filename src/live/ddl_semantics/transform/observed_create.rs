@@ -16,6 +16,21 @@ pub(super) fn parse_with_mode(
     sql: &str,
     mode: SourceSqlMode,
 ) -> Result<ParsedCreateTableAst, String> {
+    parse_with_mode_and_ctas_surface(sql, mode, false)
+}
+
+pub(super) fn parse_replicated_ctas_with_mode(
+    sql: &str,
+    mode: SourceSqlMode,
+) -> Result<ParsedCreateTableAst, String> {
+    parse_with_mode_and_ctas_surface(sql, mode, true)
+}
+
+fn parse_with_mode_and_ctas_surface(
+    sql: &str,
+    mode: SourceSqlMode,
+    allow_keyless_without_table_options: bool,
+) -> Result<ParsedCreateTableAst, String> {
     let sql = remove_ordinary_comments_with_mode(sql, mode)?;
     let no_escapes = mode.0.is_some_and(|bits| bits & (1 << 20) != 0);
     let (tokens, quoted) = tokenize_ddl_with_quoted_flags_mode(&sql, no_escapes)?;
@@ -98,7 +113,7 @@ pub(super) fn parse_with_mode(
         parser.keyword(",")?;
     }
     parser.keyword(")")?;
-    let (character_set, collation) = parser.table_options()?;
+    let (character_set, collation) = parser.table_options(allow_keyless_without_table_options)?;
     if parser.at(";") {
         parser.keyword(";")?;
     }
@@ -106,7 +121,13 @@ pub(super) fn parse_with_mode(
         return Err("unmodeled CREATE tail".into());
     }
     bind_generated_create_references(&mut columns)?;
-    validate_definitions(&columns, &primary_key, &indexes, &check_constraints)?;
+    validate_definitions(
+        &columns,
+        &primary_key,
+        &indexes,
+        &check_constraints,
+        allow_keyless_without_table_options,
+    )?;
     validate_foreign_keys(&foreign_keys, &columns, &primary_key, &indexes)?;
     for column in &mut columns {
         if primary_key
@@ -135,6 +156,7 @@ fn validate_definitions(
     primary: &[String],
     indexes: &[ParsedIndexAst],
     check_constraints: &[ParsedCheckConstraintAst],
+    allow_keyless_without_table_options: bool,
 ) -> Result<(), String> {
     let names = columns
         .iter()
@@ -149,6 +171,7 @@ fn validate_definitions(
         .map(|constraint| constraint.name.to_ascii_lowercase())
         .collect::<BTreeSet<_>>();
     if columns.is_empty()
+        || (!allow_keyless_without_table_options && primary.is_empty())
         || names.len() != columns.len()
         || index_names.len() != indexes.len()
         || check_names.len() != check_constraints.len()
@@ -373,8 +396,11 @@ impl Parser {
         })
     }
 
-    fn table_options(&mut self) -> Result<(Option<String>, Option<String>), String> {
-        if self.position == self.tokens.len() {
+    fn table_options(
+        &mut self,
+        allow_missing: bool,
+    ) -> Result<(Option<String>, Option<String>), String> {
+        if allow_missing && self.position == self.tokens.len() {
             return Ok((None, None));
         }
         for keyword in ["ENGINE", "=", "InnoDB"] {
@@ -905,7 +931,8 @@ mod tests {
     #[test]
     fn ctas_create_without_primary_key_accepts_mapped_columns() {
         let sql = "CREATE TABLE `artists_total_projects_bak_20261127` (\n  `id` mediumint(8) unsigned NOT NULL DEFAULT 0,\n  `total_projects` mediumint(3) unsigned NOT NULL DEFAULT 0\n)";
-        let ast = parse(sql).expect("row-binlog CREATE TABLE definition");
+        let ast = parse_replicated_ctas_with_mode(sql, SourceSqlMode(None))
+            .expect("row-binlog CREATE TABLE definition");
         assert!(ast.primary_key.is_empty());
         assert_eq!(ast.columns[0].column_type, "mediumint unsigned");
         assert_eq!(ast.columns[0].default_sql.as_deref(), Some("0"));

@@ -722,6 +722,17 @@ pub fn parse_fixture_create_table_with_mode(
     Ok(ast)
 }
 
+pub(crate) fn parse_replicated_ctas_create_table_with_mode(
+    source_sql: &str,
+    mode: SourceSqlMode,
+) -> Result<ParsedCreateTableAst, String> {
+    let ast = observed_create::parse_replicated_ctas_with_mode(source_sql, mode)?;
+    if ast.name.eq_ignore_ascii_case("assistant_reply_reports") {
+        return Err("assistant_reply_reports CREATE is admitted only by exact hash".into());
+    }
+    Ok(ast)
+}
+
 pub fn supports_fixture_create_table(source_sql: &str) -> bool {
     parse_fixture_create_table(source_sql).is_ok()
 }

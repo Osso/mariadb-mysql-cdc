@@ -5,6 +5,7 @@ use super::model::{
 use super::sql::{
     build_delete_statement, build_insert_statement, build_update_statement, primary_key_values,
     validate_row_has_primary_key, validate_rows_have_primary_key_values,
+    validate_rows_have_primary_keys,
 };
 use crate::probe::BinlogCoordinate;
 use crate::target::{
@@ -64,7 +65,11 @@ where
     }
 
     pub fn apply_write_rows(&self, event: &WriteRowsEvent) -> RowResult<()> {
-        self.apply_row_event(write_rows_input(event))
+        self.apply_row_event(write_rows_input(event, false))
+    }
+
+    pub fn apply_ctas_write_rows(&self, event: &WriteRowsEvent) -> RowResult<()> {
+        self.apply_row_event(write_rows_input(event, true))
     }
 
     pub fn apply_update_rows(&self, event: &UpdateRowsEvent) -> RowResult<()> {
@@ -121,13 +126,21 @@ where
     }
 }
 
-fn write_rows_input(event: &WriteRowsEvent) -> RowEventInput<'_, RowImage> {
+fn write_rows_input(
+    event: &WriteRowsEvent,
+    allow_keyless_table: bool,
+) -> RowEventInput<'_, RowImage> {
+    let preflight = if allow_keyless_table {
+        validate_rows_have_primary_key_values
+    } else {
+        validate_rows_have_primary_keys
+    };
     RowEventInput::new(
         event.table_id,
         &event.coordinate,
         &event.rows,
         RowOperation::Insert,
-        validate_rows_have_primary_key_values,
+        preflight,
         insert_change,
     )
 }

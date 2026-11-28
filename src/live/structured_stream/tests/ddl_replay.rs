@@ -1,5 +1,93 @@
 use super::*;
 
+const REPLICATED_CTAS_CREATE_SQL: &str = "CREATE TABLE `artists_total_projects_bak_20261127` (\n  `id` mediumint(8) unsigned NOT NULL DEFAULT 0,\n  `total_projects` mediumint(3) unsigned NOT NULL DEFAULT 0\n)";
+const REPLICATED_CTAS_QUERY_END: u64 = 241_148_243;
+const REPLICATED_CTAS_TABLE_MAP_START: u32 = 241_148_408;
+const REPLICATED_CTAS_TABLE_MAP_LENGTH: u32 = 30;
+const REPLICATED_CTAS_WRITE_LENGTH: u32 = 100;
+const REPLICATED_CTAS_XID_LENGTH: u32 = 19;
+const REPLICATED_CTAS_XID_END: u32 = REPLICATED_CTAS_TABLE_MAP_START
+    + REPLICATED_CTAS_TABLE_MAP_LENGTH
+    + REPLICATED_CTAS_WRITE_LENGTH
+    + REPLICATED_CTAS_XID_LENGTH;
+
+fn replicated_ctas_ddl() -> DdlEvent {
+    DdlEvent {
+        source_identity: "source#server-id=3".into(),
+        source_server_id: 3,
+        binlog_file: "mysqld-bin.003642".into(),
+        event_start_position: 241_148_006,
+        event_end_position: REPLICATED_CTAS_QUERY_END,
+        schema_name: "globalcomix".into(),
+        raw_sql: REPLICATED_CTAS_CREATE_SQL.into(),
+    }
+}
+
+fn replicated_ctas_header(event_length: u32, next_event_position: u32) -> EventHeader {
+    EventHeader {
+        timestamp: 1,
+        event_type: 0,
+        server_id: 3,
+        event_length,
+        next_event_position,
+        event_flags: 0,
+    }
+}
+
+fn replicated_ctas_group_events() -> Vec<(EventHeader, BinlogEvent)> {
+    let table_id = 1650;
+    vec![
+        (
+            replicated_ctas_header(
+                REPLICATED_CTAS_TABLE_MAP_LENGTH,
+                REPLICATED_CTAS_TABLE_MAP_START + REPLICATED_CTAS_TABLE_MAP_LENGTH,
+            ),
+            BinlogEvent::TableMapEvent(mysql_cdc::events::table_map_event::TableMapEvent {
+                table_id,
+                database_name: "globalcomix".into(),
+                table_name: "artists_total_projects_bak_20261127".into(),
+                column_types: vec![9, 9],
+                column_metadata: vec![0, 0],
+                null_bitmap: vec![false, false],
+                table_metadata: None,
+            }),
+        ),
+        (
+            replicated_ctas_header(
+                REPLICATED_CTAS_WRITE_LENGTH,
+                REPLICATED_CTAS_TABLE_MAP_START
+                    + REPLICATED_CTAS_TABLE_MAP_LENGTH
+                    + REPLICATED_CTAS_WRITE_LENGTH,
+            ),
+            BinlogEvent::WriteRowsEvent(MysqlCdcWriteRowsEvent {
+                table_id,
+                flags: 1,
+                columns_number: 2,
+                columns_present: vec![true, true],
+                rows: vec![RowData::new(vec![
+                    Some(MySqlValue::MediumInt(1)),
+                    Some(MySqlValue::MediumInt(2)),
+                ])],
+            }),
+        ),
+        (
+            replicated_ctas_header(REPLICATED_CTAS_XID_LENGTH, REPLICATED_CTAS_XID_END),
+            BinlogEvent::XidEvent(XidEvent { xid: 3_962_173_155 }),
+        ),
+    ]
+}
+
+fn replicated_ctas_query_event() -> BinlogEvent {
+    BinlogEvent::QueryEvent(QueryEvent {
+        thread_id: 1,
+        duration: 0,
+        error_code: 0,
+        status_variables: Vec::new(),
+        database_name: "globalcomix".into(),
+        sql_statement: REPLICATED_CTAS_CREATE_SQL.into(),
+    })
+}
+
 #[test]
 fn admitted_source_only_release_move_procedures_bypass_qualification_rejection() {
     for source_sql in [
@@ -903,6 +991,14 @@ fn unsupported_create_table_stays_translation_pending_without_target_or_checkpoi
 }
 
 #[test]
+fn standalone_keyless_no_options_create_stays_translation_pending_without_execution() {
+    assert_translation_pending_without_execution_with_error(
+        "CREATE TABLE `artists_total_projects_bak_20261127` (\n  `id` mediumint(8) unsigned NOT NULL DEFAULT 0,\n  `total_projects` mediumint(3) unsigned NOT NULL DEFAULT 0\n)",
+        None,
+    );
+}
+
+#[test]
 fn escaped_default_stays_pending_without_target_or_checkpoint_execution() {
     assert_translation_pending_without_execution(
         r"ALTER TABLE accounts ALTER COLUMN handle SET DEFAULT 'line\nbreak'",
@@ -910,6 +1006,13 @@ fn escaped_default_stays_pending_without_target_or_checkpoint_execution() {
 }
 
 fn assert_translation_pending_without_execution(sql: &str) {
+    assert_translation_pending_without_execution_with_error(sql, Some("translator unavailable"));
+}
+
+fn assert_translation_pending_without_execution_with_error(
+    sql: &str,
+    expected_error: Option<&str>,
+) {
     let executor = TransactionRecordingExecutor::default();
     let mut applier = crate::row::RowApplier::new(executor);
     let journal = RecordingDdlReplayJournal::default();
@@ -951,12 +1054,11 @@ fn assert_translation_pending_without_execution(sql: &str) {
     )
     .expect_err("unsupported DDL must remain translation-pending");
 
-    assert!(
-        error
-            .to_string()
-            .to_ascii_lowercase()
-            .contains("translator unavailable")
-    );
+    if let Some(expected) = expected_error {
+        assert!(error.to_string().contains(expected));
+    } else {
+        assert!(!error.to_string().is_empty());
+    }
     assert_eq!(
         *journal.status.borrow(),
         Some(DdlReplayStatus::TranslationPending)
@@ -1184,125 +1286,6 @@ fn altered_assistant_reply_reports_create_remains_translation_pending() {
         )
         .is_some()
     );
-}
-
-#[test]
-fn row_binlog_ctas_create_promotes_pending_creates_table_and_applies_following_rows() {
-    let operations = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-    let executor = TransactionRecordingExecutor::with_operations(operations.clone());
-    let mut applier = crate::row::RowApplier::new(executor);
-    let journal = RecordingDdlReplayJournal::with_operations(operations.clone());
-    *journal.status.borrow_mut() = Some(DdlReplayStatus::TranslationPending);
-    let semantic_inventory = RecordingSemanticInventory {
-        absent_target_create_evidence: true,
-        ..RecordingSemanticInventory::default()
-    };
-    let resolver = FixtureSchemaResolver;
-    let mut state = StructuredEventState::new(Some("globalcomix".to_string()));
-    let mut current_file = "mysqld-bin.003642".to_string();
-    let mut transaction = TargetTransaction::default();
-    let event = BinlogEvent::QueryEvent(QueryEvent {
-        thread_id: 1,
-        duration: 0,
-        error_code: 0,
-        status_variables: Vec::new(),
-        database_name: "globalcomix".to_string(),
-        sql_statement: "CREATE TABLE `artists_total_projects_bak_20261127` (\n  `id` mediumint(8) unsigned NOT NULL DEFAULT 0,\n  `total_projects` mediumint(3) unsigned NOT NULL DEFAULT 0\n)".into(),
-    });
-    let header = EventHeader {
-        timestamp: 0,
-        event_type: 2,
-        server_id: 3,
-        event_length: 237,
-        next_event_position: 241_148_243,
-        event_flags: 0,
-    };
-    let mut context = StreamEventContext {
-        schema_resolver: &resolver,
-        state: &mut state,
-        target_transaction: &mut transaction,
-        checkpoint_store: Some(&NoopCheckpointStore),
-        transaction_checkpoint_table: Some("cdc.stream_checkpoint"),
-        transaction_checkpoint_name: Some("stream-binlog:test-source"),
-        current_file: &mut current_file,
-        group_config: TargetTransactionGroupConfig::default(),
-    };
-
-    let outcome = handle_ddl_event(
-        &mut applier,
-        &journal,
-        &semantic_inventory,
-        "production-source",
-        &mut context,
-        &header,
-        &event,
-    )
-    .expect("row-binlog CREATE TABLE replay")
-    .expect("row-binlog CREATE TABLE outcome");
-
-    assert_eq!(
-        outcome.resume_coordinate,
-        Some(BinlogCoordinate {
-            file: "mysqld-bin.003642".into(),
-            position: 241_148_243,
-        })
-    );
-    assert_eq!(
-        journal
-            .evidence
-            .borrow()
-            .as_ref()
-            .and_then(|evidence| evidence.generated_sql.as_deref()),
-        Some(
-            "CREATE TABLE `artists_total_projects_bak_20261127` (`id` MEDIUMINT UNSIGNED NOT NULL DEFAULT 0, `total_projects` MEDIUMINT UNSIGNED NOT NULL DEFAULT 0) ENGINE=InnoDB DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
-        )
-    );
-    assert_eq!(
-        operations.borrow().as_slice(),
-        &[
-            "PROMOTE",
-            "EXEC",
-            "APPLIED",
-            "BEGIN",
-            "LOCK_CHECKPOINT",
-            "EXEC",
-            "CHECKPOINT",
-            "COMMIT"
-        ]
-    );
-
-    applier.apply_table_map(crate::row::TableMapEvent {
-        coordinate: BinlogCoordinate {
-            file: "mysqld-bin.003642".into(),
-            position: 241_148_408,
-        },
-        table: crate::row::RowTableMap {
-            table_id: 1650,
-            schema: "globalcomix".into(),
-            table: "artists_total_projects_bak_20261127".into(),
-            columns: vec!["id".into(), "total_projects".into()],
-            primary_key: Vec::new(),
-            generated_columns: Vec::new(),
-            signed_columns: Vec::new(),
-            enum_columns: Default::default(),
-            set_columns: Default::default(),
-        },
-    });
-    let row = std::collections::BTreeMap::from([
-        ("id".into(), mysql::Value::Int(1)),
-        ("total_projects".into(), mysql::Value::Int(2)),
-    ]);
-    applier
-        .apply_write_rows(&crate::row::WriteRowsEvent {
-            coordinate: BinlogCoordinate {
-                file: "mysqld-bin.003642".into(),
-                position: 241_148_500,
-            },
-            table_id: 1650,
-            rows: vec![row],
-        })
-        .expect("following Write_rows event applies");
-    assert_eq!(operations.borrow().last(), Some(&"EXEC"));
 }
 
 #[test]
@@ -2031,6 +2014,649 @@ fn qualified_ddl_with_different_default_database_routes_to_translation_pending()
     );
 
     assert!(manual.is_some());
+}
+
+struct ClearsAbsentCtasTargetOnCreate<'a>(&'a RecordingSemanticInventory);
+
+impl TargetExecutor for ClearsAbsentCtasTargetOnCreate<'_> {
+    fn execute(
+        &self,
+        _statement: &crate::target::SqlStatement,
+    ) -> Result<(), crate::target::TargetExecuteError> {
+        self.0.observed_state_override.replace(None);
+        Ok(())
+    }
+}
+
+fn replay_replicated_ctas_fixture(
+    applier: &mut crate::row::RowApplier<TransactionRecordingExecutor>,
+    journal: &RecordingDdlReplayJournal,
+    semantic_inventory: &RecordingSemanticInventory,
+    checkpoint_store: &RecordingCheckpointStore,
+    ddl: &DdlEvent,
+    group: ReplicatedCreateGroup,
+) -> Result<StructuredEventOutcome, ApplyBinlogError> {
+    let mut query_event = replicated_ctas_query_event();
+    if let BinlogEvent::QueryEvent(query) = &mut query_event {
+        query.sql_statement = ddl.raw_sql.clone();
+    }
+    if group.has_primary_key {
+        prepare_or_resume_replicated_ctas_table(
+            applier.executor(),
+            journal,
+            semantic_inventory,
+            ddl,
+            &query_event,
+        )?;
+    } else {
+        super::super::init::prepare_or_resume_keyless_replicated_ctas(
+            journal,
+            semantic_inventory,
+            ddl,
+            &query_event,
+        )?;
+    }
+    let mut state = StructuredEventState::new(Some("globalcomix".into()));
+    let mut target_transaction = TargetTransaction::default();
+    let mut current_file = ddl.binlog_file.clone();
+    ReplicatedCtasReplayContext {
+        applier,
+        schema_resolver: &FixtureSchemaResolver,
+        state: &mut state,
+        target_transaction: &mut target_transaction,
+        current_file: &mut current_file,
+        group_config: TargetTransactionGroupConfig::default(),
+        checkpoint_store: Some(checkpoint_store),
+        checkpoint_table: "cdc.stream_checkpoints",
+        checkpoint_name: "source#server-id=3",
+        journal,
+        ddl_event: ddl,
+        source_only: !group.has_primary_key,
+    }
+    .apply(group)
+}
+
+#[test]
+fn prepared_source_only_keyless_ctas_resumes_and_checkpoints_at_xid() {
+    let operations = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let mut applier = crate::row::RowApplier::new(TransactionRecordingExecutor::with_operations(
+        std::rc::Rc::clone(&operations),
+    ));
+    let journal = RecordingDdlReplayJournal::with_operations(std::rc::Rc::clone(&operations));
+    *journal.status.borrow_mut() = Some(DdlReplayStatus::TranslationPending);
+    let semantic_inventory = RecordingSemanticInventory {
+        absent_target_create_evidence: true,
+        ..RecordingSemanticInventory::default()
+    };
+    let ddl = replicated_ctas_ddl();
+    let checkpoint_store = RecordingCheckpointStore::new(std::rc::Rc::clone(&operations));
+    journal.fail_mark_applied_once.set(true);
+    let mut query_event = replicated_ctas_query_event();
+    if let BinlogEvent::QueryEvent(query) = &mut query_event {
+        query.sql_statement = ddl.raw_sql.clone();
+    }
+    let prepare_error = super::super::init::prepare_or_resume_keyless_replicated_ctas(
+        &journal,
+        &semantic_inventory,
+        &ddl,
+        &query_event,
+    )
+    .expect_err("simulate crash after durable prepare");
+    assert!(
+        prepare_error
+            .to_string()
+            .contains("fixture journal write failed")
+    );
+    assert_eq!(*journal.status.borrow(), Some(DdlReplayStatus::Prepared));
+    let prepared_evidence = journal.evidence.borrow().clone().unwrap();
+    semantic_inventory
+        .observed_state_override
+        .replace(Some(prepared_evidence.pre_state));
+    let group = parse_replicated_create_group(&ddl, replicated_ctas_group_events())
+        .expect("valid keyless CTAS group");
+    assert!(!group.has_primary_key);
+    let outcome = replay_replicated_ctas_fixture(
+        &mut applier,
+        &journal,
+        &semantic_inventory,
+        &checkpoint_store,
+        &ddl,
+        group,
+    )
+    .expect("resume prepared source-only CTAS");
+    let evidence = journal
+        .evidence
+        .borrow()
+        .clone()
+        .expect("source-only evidence");
+
+    assert_eq!(evidence.generated_sql, None);
+    assert_eq!(evidence.pre_state, evidence.expected_post_state);
+    assert!(
+        evidence
+            .canonical_ast
+            .contains("replicated_ctas_source_only")
+    );
+    assert_eq!(
+        outcome.resume_coordinate.as_ref().unwrap().position,
+        u64::from(REPLICATED_CTAS_XID_END)
+    );
+    assert_eq!(
+        applier.executor().saved_positions.borrow().as_slice(),
+        &[u64::from(REPLICATED_CTAS_XID_END)]
+    );
+    assert_eq!(journal.status.borrow().unwrap(), DdlReplayStatus::Applied);
+    assert_eq!(
+        operations
+            .borrow()
+            .iter()
+            .filter(|&&op| op == "EXEC")
+            .count(),
+        1
+    );
+    assert_eq!(operations.borrow().last(), Some(&"COMMIT"));
+}
+
+#[test]
+fn applied_source_only_keyless_ctas_resumes_and_checkpoints_at_xid() {
+    let operations = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let mut applier = crate::row::RowApplier::new(TransactionRecordingExecutor::with_operations(
+        std::rc::Rc::clone(&operations),
+    ));
+    let journal = RecordingDdlReplayJournal::with_operations(std::rc::Rc::clone(&operations));
+    *journal.status.borrow_mut() = Some(DdlReplayStatus::TranslationPending);
+    let semantic_inventory = RecordingSemanticInventory {
+        absent_target_create_evidence: true,
+        ..RecordingSemanticInventory::default()
+    };
+    let ddl = replicated_ctas_ddl();
+    let group = parse_replicated_create_group(&ddl, replicated_ctas_group_events())
+        .expect("valid keyless CTAS group");
+    let checkpoint_store = RecordingCheckpointStore::new(std::rc::Rc::clone(&operations));
+    let mut query_event = replicated_ctas_query_event();
+    if let BinlogEvent::QueryEvent(query) = &mut query_event {
+        query.sql_statement = ddl.raw_sql.clone();
+    }
+    super::super::init::prepare_or_resume_keyless_replicated_ctas(
+        &journal,
+        &semantic_inventory,
+        &ddl,
+        &query_event,
+    )
+    .expect("prepare and apply source-only CTAS before simulated crash");
+    assert_eq!(journal.status.borrow().unwrap(), DdlReplayStatus::Applied);
+    let applied_evidence = journal.evidence.borrow().clone().unwrap();
+    semantic_inventory
+        .observed_state_override
+        .replace(Some(applied_evidence.pre_state));
+
+    let outcome = replay_replicated_ctas_fixture(
+        &mut applier,
+        &journal,
+        &semantic_inventory,
+        &checkpoint_store,
+        &ddl,
+        group,
+    )
+    .expect("resume applied source-only CTAS");
+
+    assert_eq!(
+        outcome.resume_coordinate.as_ref().unwrap().position,
+        u64::from(REPLICATED_CTAS_XID_END)
+    );
+    assert_eq!(
+        applier.executor().saved_positions.borrow().as_slice(),
+        &[u64::from(REPLICATED_CTAS_XID_END)]
+    );
+    assert_eq!(operations.borrow().last(), Some(&"COMMIT"));
+}
+
+fn old_keyless_ctas_evidence(
+    inventory: &RecordingSemanticInventory,
+    ddl: &DdlEvent,
+) -> super::super::super::ddl_semantics::DdlSemanticEvidence {
+    super::super::super::ddl_semantics::DdlSemanticInventory::capture_evidence(
+        inventory,
+        &ddl.raw_sql,
+        &ddl.binlog_file,
+        ddl.event_end_position,
+    )
+    .expect("old image prepared evidence")
+}
+
+#[test]
+fn prepared_keyless_ctas_from_old_image_recovers_and_checkpoints_at_xid() {
+    let operations = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let mut applier = crate::row::RowApplier::new(TransactionRecordingExecutor::with_operations(
+        std::rc::Rc::clone(&operations),
+    ));
+    let journal = RecordingDdlReplayJournal::with_operations(std::rc::Rc::clone(&operations));
+    let semantic_inventory = RecordingSemanticInventory {
+        absent_target_create_evidence: true,
+        ..RecordingSemanticInventory::default()
+    };
+    let ddl = replicated_ctas_ddl();
+    let group = parse_replicated_create_group(&ddl, replicated_ctas_group_events())
+        .expect("valid keyless CTAS group");
+    let old_evidence = old_keyless_ctas_evidence(&semantic_inventory, &ddl);
+    semantic_inventory
+        .observed_state_override
+        .replace(Some(old_evidence.pre_state.clone()));
+    *journal.status.borrow_mut() = Some(DdlReplayStatus::Prepared);
+    *journal.evidence.borrow_mut() = Some(old_evidence);
+    let checkpoint_store = RecordingCheckpointStore::new(std::rc::Rc::clone(&operations));
+
+    let outcome = replay_replicated_ctas_fixture(
+        &mut applier,
+        &journal,
+        &semantic_inventory,
+        &checkpoint_store,
+        &ddl,
+        group,
+    )
+    .expect("recover prepared keyless CTAS");
+    let evidence = journal
+        .evidence
+        .borrow()
+        .clone()
+        .expect("source-only evidence");
+
+    assert_eq!(journal.status.borrow().unwrap(), DdlReplayStatus::Applied);
+    assert_eq!(evidence.generated_sql, None);
+    assert_eq!(evidence.pre_state, evidence.expected_post_state);
+    assert_eq!(
+        outcome.resume_coordinate.as_ref().unwrap().position,
+        u64::from(REPLICATED_CTAS_XID_END)
+    );
+    assert_eq!(
+        applier.executor().saved_positions.borrow().as_slice(),
+        &[u64::from(REPLICATED_CTAS_XID_END)]
+    );
+    let operations = operations.borrow();
+    assert!(
+        operations.iter().position(|op| *op == "BLOCKED")
+            < operations.iter().position(|op| *op == "RECOVER_BLOCKED")
+    );
+    assert_eq!(operations.last(), Some(&"COMMIT"));
+}
+
+#[test]
+fn blocked_keyless_ctas_from_old_image_recovers_and_checkpoints_at_xid() {
+    let operations = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let mut applier = crate::row::RowApplier::new(TransactionRecordingExecutor::with_operations(
+        std::rc::Rc::clone(&operations),
+    ));
+    let journal = RecordingDdlReplayJournal::with_operations(std::rc::Rc::clone(&operations));
+    let semantic_inventory = RecordingSemanticInventory {
+        absent_target_create_evidence: true,
+        ..RecordingSemanticInventory::default()
+    };
+    let ddl = replicated_ctas_ddl();
+    let group = parse_replicated_create_group(&ddl, replicated_ctas_group_events())
+        .expect("valid keyless CTAS group");
+    let old_evidence = old_keyless_ctas_evidence(&semantic_inventory, &ddl);
+    semantic_inventory
+        .observed_state_override
+        .replace(Some(old_evidence.pre_state.clone()));
+    *journal.status.borrow_mut() = Some(DdlReplayStatus::Blocked);
+    *journal.evidence.borrow_mut() = Some(old_evidence);
+    let checkpoint_store = RecordingCheckpointStore::new(std::rc::Rc::clone(&operations));
+
+    let outcome = replay_replicated_ctas_fixture(
+        &mut applier,
+        &journal,
+        &semantic_inventory,
+        &checkpoint_store,
+        &ddl,
+        group,
+    )
+    .expect("recover blocked keyless CTAS");
+
+    assert_eq!(journal.status.borrow().unwrap(), DdlReplayStatus::Applied);
+    assert_eq!(
+        journal.evidence.borrow().as_ref().unwrap().generated_sql,
+        None
+    );
+    assert_eq!(
+        outcome.resume_coordinate.as_ref().unwrap().position,
+        u64::from(REPLICATED_CTAS_XID_END)
+    );
+    assert_eq!(
+        applier.executor().saved_positions.borrow().as_slice(),
+        &[u64::from(REPLICATED_CTAS_XID_END)]
+    );
+    assert!(!operations.borrow().contains(&"BLOCKED"));
+    assert_eq!(operations.borrow().last(), Some(&"COMMIT"));
+}
+
+#[test]
+fn old_keyless_ctas_evidence_mismatch_fails_closed_without_checkpoint() {
+    let operations = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let mut applier = crate::row::RowApplier::new(TransactionRecordingExecutor::with_operations(
+        std::rc::Rc::clone(&operations),
+    ));
+    let journal = RecordingDdlReplayJournal::with_operations(std::rc::Rc::clone(&operations));
+    let semantic_inventory = RecordingSemanticInventory {
+        absent_target_create_evidence: true,
+        ..RecordingSemanticInventory::default()
+    };
+    let ddl = replicated_ctas_ddl();
+    let group = parse_replicated_create_group(&ddl, replicated_ctas_group_events())
+        .expect("valid keyless CTAS group");
+    let mut old_evidence = old_keyless_ctas_evidence(&semantic_inventory, &ddl);
+    old_evidence.generated_sql = Some("CREATE TABLE unrelated (id INT)".to_string());
+    *journal.status.borrow_mut() = Some(DdlReplayStatus::Prepared);
+    *journal.evidence.borrow_mut() = Some(old_evidence.clone());
+    let checkpoint_store = RecordingCheckpointStore::new(std::rc::Rc::clone(&operations));
+
+    let error = replay_replicated_ctas_fixture(
+        &mut applier,
+        &journal,
+        &semantic_inventory,
+        &checkpoint_store,
+        &ddl,
+        group,
+    )
+    .expect_err("mismatched old evidence must block");
+
+    assert!(matches!(error, ApplyBinlogError::DdlBlocked(_)));
+    assert_eq!(journal.status.borrow().unwrap(), DdlReplayStatus::Prepared);
+    assert_eq!(journal.evidence.borrow().as_ref(), Some(&old_evidence));
+    assert!(applier.executor().saved_positions.borrow().is_empty());
+}
+
+#[test]
+fn old_keyless_ctas_with_present_target_fails_closed() {
+    let operations = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let mut applier = crate::row::RowApplier::new(TransactionRecordingExecutor::with_operations(
+        std::rc::Rc::clone(&operations),
+    ));
+    let journal = RecordingDdlReplayJournal::with_operations(std::rc::Rc::clone(&operations));
+    let semantic_inventory = RecordingSemanticInventory {
+        absent_target_create_evidence: true,
+        ..RecordingSemanticInventory::default()
+    };
+    let ddl = replicated_ctas_ddl();
+    let group = parse_replicated_create_group(&ddl, replicated_ctas_group_events())
+        .expect("valid keyless CTAS group");
+    let old_evidence = old_keyless_ctas_evidence(&semantic_inventory, &ddl);
+    semantic_inventory
+        .observed_state_override
+        .replace(Some(old_evidence.expected_post_state.clone()));
+    *journal.status.borrow_mut() = Some(DdlReplayStatus::Blocked);
+    *journal.evidence.borrow_mut() = Some(old_evidence.clone());
+    let checkpoint_store = RecordingCheckpointStore::new(std::rc::Rc::clone(&operations));
+
+    let error = replay_replicated_ctas_fixture(
+        &mut applier,
+        &journal,
+        &semantic_inventory,
+        &checkpoint_store,
+        &ddl,
+        group,
+    )
+    .expect_err("a present target must block source-only recovery");
+
+    assert!(matches!(error, ApplyBinlogError::DdlBlocked(_)));
+    assert_eq!(journal.status.borrow().unwrap(), DdlReplayStatus::Blocked);
+    assert_eq!(journal.evidence.borrow().as_ref(), Some(&old_evidence));
+    assert!(applier.executor().saved_positions.borrow().is_empty());
+    assert!(operations.borrow().is_empty());
+}
+
+#[test]
+fn keyed_replicated_ctas_create_failure_stays_prepared_and_retries_at_xid() {
+    let operations = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let mut applier = crate::row::RowApplier::new(TransactionRecordingExecutor::with_operations(
+        std::rc::Rc::clone(&operations),
+    ));
+    let journal = RecordingDdlReplayJournal::with_operations(std::rc::Rc::clone(&operations));
+    *journal.status.borrow_mut() = Some(DdlReplayStatus::TranslationPending);
+    let semantic_inventory = RecordingSemanticInventory {
+        absent_target_create_evidence: true,
+        ..RecordingSemanticInventory::default()
+    };
+    let mut ddl = replicated_ctas_ddl();
+    ddl.raw_sql.pop();
+    ddl.raw_sql.push_str(", PRIMARY KEY (`id`)) ENGINE=InnoDB");
+    let mut query_event = replicated_ctas_query_event();
+    if let BinlogEvent::QueryEvent(query) = &mut query_event {
+        query.sql_statement = ddl.raw_sql.clone();
+    }
+    let failed_executor = TransactionRecordingExecutor::failing();
+
+    let error = super::super::init::prepare_or_resume_replicated_ctas_table(
+        &failed_executor,
+        &journal,
+        &semantic_inventory,
+        &ddl,
+        &query_event,
+    )
+    .expect_err("target CREATE error must stop this attempt");
+    let recorded = journal
+        .evidence
+        .borrow()
+        .clone()
+        .expect("prepared evidence");
+
+    assert!(matches!(error, ApplyBinlogError::DdlBlocked(_)));
+    assert_eq!(journal.status.borrow().unwrap(), DdlReplayStatus::Prepared);
+    assert_eq!(journal.evidence.borrow().as_ref(), Some(&recorded));
+    assert_eq!(journal.operations.borrow().as_slice(), &["PROMOTE"]);
+    semantic_inventory
+        .observed_state_override
+        .replace(Some(recorded.pre_state.clone()));
+    super::super::init::prepare_or_resume_replicated_ctas_table(
+        &ClearsAbsentCtasTargetOnCreate(&semantic_inventory),
+        &journal,
+        &semantic_inventory,
+        &ddl,
+        &query_event,
+    )
+    .expect("retry CREATE for an absent target after the failure clears");
+    assert_eq!(journal.status.borrow().unwrap(), DdlReplayStatus::Applied);
+
+    let group = parse_replicated_create_group(&ddl, replicated_ctas_group_events())
+        .expect("valid keyed CTAS group");
+    let checkpoint_store = RecordingCheckpointStore::new(std::rc::Rc::clone(&operations));
+    let outcome = replay_replicated_ctas_fixture(
+        &mut applier,
+        &journal,
+        &semantic_inventory,
+        &checkpoint_store,
+        &ddl,
+        group,
+    )
+    .expect("retry keyed CTAS after CREATE failure clears");
+
+    assert_eq!(journal.status.borrow().unwrap(), DdlReplayStatus::Applied);
+    assert_eq!(
+        outcome.resume_coordinate.as_ref().unwrap().position,
+        u64::from(REPLICATED_CTAS_XID_END)
+    );
+    assert_eq!(
+        applier.executor().saved_positions.borrow().as_slice(),
+        &[u64::from(REPLICATED_CTAS_XID_END)]
+    );
+    assert_eq!(operations.borrow().last(), Some(&"COMMIT"));
+}
+
+#[test]
+fn replicated_ctas_replays_rows_and_checkpoints_at_xid() {
+    let operations = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let mut applier = crate::row::RowApplier::new(TransactionRecordingExecutor::with_operations(
+        std::rc::Rc::clone(&operations),
+    ));
+    let journal = RecordingDdlReplayJournal::with_operations(std::rc::Rc::clone(&operations));
+    *journal.status.borrow_mut() = Some(DdlReplayStatus::TranslationPending);
+    let semantic_inventory = RecordingSemanticInventory {
+        absent_target_create_evidence: true,
+        ..RecordingSemanticInventory::default()
+    };
+    let mut ddl = replicated_ctas_ddl();
+    ddl.raw_sql.pop();
+    ddl.raw_sql.push_str(", PRIMARY KEY (`id`)) ENGINE=InnoDB");
+    let group = parse_replicated_create_group(&ddl, replicated_ctas_group_events())
+        .expect("valid keyed CTAS group");
+    assert!(group.has_primary_key);
+    let checkpoint_store = RecordingCheckpointStore::new(std::rc::Rc::clone(&operations));
+    let outcome = replay_replicated_ctas_fixture(
+        &mut applier,
+        &journal,
+        &semantic_inventory,
+        &checkpoint_store,
+        &ddl,
+        group,
+    )
+    .expect("replay CTAS rows");
+
+    assert_eq!(
+        outcome.resume_coordinate.as_ref().unwrap().position,
+        u64::from(REPLICATED_CTAS_XID_END)
+    );
+    assert_eq!(
+        applier.executor().saved_positions.borrow().as_slice(),
+        &[u64::from(REPLICATED_CTAS_XID_END)]
+    );
+    assert!(checkpoint_store.saved_positions().is_empty());
+    assert_eq!(
+        operations
+            .borrow()
+            .iter()
+            .filter(|&&op| op == "EXEC")
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn replicated_ctas_restart_after_create_replays_empty_table_and_rejects_nonempty_table() {
+    let mut ddl = replicated_ctas_ddl();
+    ddl.raw_sql.pop();
+    ddl.raw_sql.push_str(", PRIMARY KEY (`id`)) ENGINE=InnoDB");
+    let group = parse_replicated_create_group(&ddl, replicated_ctas_group_events())
+        .expect("valid keyed CTAS group");
+    assert!(group.has_primary_key);
+    let operations = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let mut applier = crate::row::RowApplier::new(TransactionRecordingExecutor::with_operations(
+        std::rc::Rc::clone(&operations),
+    ));
+    let journal = RecordingDdlReplayJournal::with_operations(std::rc::Rc::clone(&operations));
+    let semantic_inventory = RecordingSemanticInventory {
+        absent_target_create_evidence: true,
+        ..RecordingSemanticInventory::default()
+    };
+    let evidence = super::super::super::ddl_semantics::DdlSemanticInventory::capture_evidence(
+        &semantic_inventory,
+        &ddl.raw_sql,
+        &ddl.binlog_file,
+        ddl.event_end_position,
+    )
+    .expect("capture CTAS evidence");
+    *journal.status.borrow_mut() = Some(DdlReplayStatus::Prepared);
+    *journal.evidence.borrow_mut() = Some(evidence.clone());
+    let checkpoint_store = RecordingCheckpointStore::new(std::rc::Rc::clone(&operations));
+    replay_replicated_ctas_fixture(
+        &mut applier,
+        &journal,
+        &semantic_inventory,
+        &checkpoint_store,
+        &ddl,
+        group,
+    )
+    .expect("resume after CREATE");
+    assert_eq!(
+        operations
+            .borrow()
+            .iter()
+            .filter(|&&op| op == "EXEC")
+            .count(),
+        2
+    );
+    assert_eq!(
+        applier.executor().saved_positions.borrow().as_slice(),
+        &[u64::from(REPLICATED_CTAS_XID_END)]
+    );
+    assert!(checkpoint_store.saved_positions().is_empty());
+
+    let blocked_operations = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let blocked_applier = crate::row::RowApplier::new(
+        TransactionRecordingExecutor::with_operations(std::rc::Rc::clone(&blocked_operations)),
+    );
+    let blocked_journal =
+        RecordingDdlReplayJournal::with_operations(std::rc::Rc::clone(&blocked_operations));
+    *blocked_journal.status.borrow_mut() = Some(DdlReplayStatus::Applied);
+    let blocked_evidence =
+        super::super::super::ddl_semantics::DdlSemanticInventory::capture_evidence(
+            &semantic_inventory,
+            &ddl.raw_sql,
+            &ddl.binlog_file,
+            ddl.event_end_position,
+        )
+        .expect("capture CTAS evidence");
+    *blocked_journal.evidence.borrow_mut() = Some(blocked_evidence.clone());
+    let nonempty_inventory = RecordingSemanticInventory {
+        absent_target_create_evidence: true,
+        target_row_count: 1,
+        create_observed_state: std::cell::RefCell::new(Some(
+            blocked_evidence.expected_post_state.clone(),
+        )),
+        ..RecordingSemanticInventory::default()
+    };
+    let error = prepare_or_resume_replicated_ctas_table(
+        blocked_applier.executor(),
+        &blocked_journal,
+        &nonempty_inventory,
+        &ddl,
+        &replicated_ctas_query_event(),
+    )
+    .expect_err("nonempty target blocks restart");
+    assert!(error.to_string().contains("existing rows"));
+    assert!(blocked_operations.borrow().is_empty());
+}
+
+#[test]
+fn replicated_ctas_rejects_present_target_and_extra_table_before_execution() {
+    let operations = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let applier = crate::row::RowApplier::new(TransactionRecordingExecutor::with_operations(
+        std::rc::Rc::clone(&operations),
+    ));
+    let journal = RecordingDdlReplayJournal::with_operations(std::rc::Rc::clone(&operations));
+    *journal.status.borrow_mut() = Some(DdlReplayStatus::TranslationPending);
+    let ddl = replicated_ctas_ddl();
+    let present_inventory = RecordingSemanticInventory {
+        present_target_create_evidence: true,
+        ..RecordingSemanticInventory::default()
+    };
+    let error = prepare_or_resume_replicated_ctas_table(
+        applier.executor(),
+        &journal,
+        &present_inventory,
+        &ddl,
+        &replicated_ctas_query_event(),
+    )
+    .expect_err("present destination blocks");
+    assert!(error.to_string().contains("already exists"));
+    assert!(operations.borrow().is_empty());
+
+    let mut group = replicated_ctas_group_events();
+    group.insert(
+        1,
+        (
+            replicated_ctas_header(30, REPLICATED_CTAS_TABLE_MAP_START + 60),
+            BinlogEvent::TableMapEvent(mysql_cdc::events::table_map_event::TableMapEvent {
+                table_id: 1651,
+                database_name: "globalcomix".into(),
+                table_name: "other_table".into(),
+                column_types: vec![3],
+                column_metadata: vec![0],
+                null_bitmap: vec![false],
+                table_metadata: None,
+            }),
+        ),
+    );
+    assert!(parse_replicated_create_group(&ddl, group).is_err());
+    assert!(operations.borrow().is_empty());
 }
 
 #[test]

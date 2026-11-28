@@ -37,6 +37,31 @@ pub(super) fn apply_write_rows_event<E>(
 where
     E: TargetExecutor,
 {
+    apply_write_rows_with_ctas_policy(applier, state, coordinate, rows, false)
+}
+
+pub(super) fn apply_ctas_write_rows_event<E>(
+    applier: &mut RowApplier<E>,
+    state: &StructuredEventState,
+    coordinate: &BinlogCoordinate,
+    rows: &mysql_cdc::events::row_events::write_rows_event::WriteRowsEvent,
+) -> Result<EventPolicy, ApplyBinlogError>
+where
+    E: TargetExecutor,
+{
+    apply_write_rows_with_ctas_policy(applier, state, coordinate, rows, true)
+}
+
+fn apply_write_rows_with_ctas_policy<E>(
+    applier: &mut RowApplier<E>,
+    state: &StructuredEventState,
+    coordinate: &BinlogCoordinate,
+    rows: &mysql_cdc::events::row_events::write_rows_event::WriteRowsEvent,
+    allow_keyless: bool,
+) -> Result<EventPolicy, ApplyBinlogError>
+where
+    E: TargetExecutor,
+{
     if state.is_ignored_table_id(rows.table_id) {
         return Ok(EventPolicy::Ignore);
     }
@@ -47,9 +72,12 @@ where
         table_id: rows.table_id,
         rows: map_row_data_list(&rows.rows, &table)?,
     };
-    applier
-        .apply_write_rows(&event)
-        .map_err(|error| ApplyBinlogError::Target(error.to_string()))?;
+    let result = if allow_keyless {
+        applier.apply_ctas_write_rows(&event)
+    } else {
+        applier.apply_write_rows(&event)
+    };
+    result.map_err(|error| ApplyBinlogError::Target(error.to_string()))?;
     Ok(EventPolicy::ApplyRows)
 }
 

@@ -12,6 +12,7 @@ use mysql_cdc::events::xid_event::XidEvent;
 use mysql_cdc::starting_strategy::StartingStrategy;
 use std::fs::File;
 
+mod account_ddl;
 mod ddl_checkpoint;
 mod ddl_replay;
 mod event;
@@ -20,6 +21,7 @@ mod schema;
 mod token;
 mod transaction;
 mod value;
+mod zero_ddl_position;
 
 fn convert_mysql_value(value: &Option<MySqlValue>, signed: bool) -> Value {
     mysql_value_to_target_value(value, signed, None).expect("convert mysql value")
@@ -140,6 +142,10 @@ fn fixture_table_schema(
     match (table, column_count) {
         ("audit_log", 3) => Ok(schema(vec!["id", "account_id", "message"])),
         ("accounts", 5) => Ok(schema(vec!["id", "name", "balance", "note", "created_at"])),
+        ("artists_total_projects_bak_20261127", 2) => Ok(schema_with_primary_key(
+            vec!["id", "total_projects"],
+            Vec::new(),
+        )),
         ("accounts", 6) => Ok(schema(vec![
             "id",
             "name",
@@ -276,7 +282,9 @@ struct RecordingSemanticInventory {
     use_live_transform: bool,
     present_target_create_evidence: bool,
     absent_target_create_evidence: bool,
+    target_row_count: u64,
     create_observed_state: std::cell::RefCell<Option<String>>,
+    observed_state_override: std::cell::RefCell<Option<String>>,
 }
 
 impl Default for RecordingSemanticInventory {
@@ -295,7 +303,9 @@ impl Default for RecordingSemanticInventory {
             use_live_transform: false,
             present_target_create_evidence: false,
             absent_target_create_evidence: false,
+            target_row_count: 0,
             create_observed_state: std::cell::RefCell::new(None),
+            observed_state_override: std::cell::RefCell::new(None),
         }
     }
 }
@@ -341,7 +351,10 @@ impl super::super::ddl_semantics::DdlSemanticInventory for RecordingSemanticInve
             return Ok(self.evidence.clone());
         }
         if self.present_target_create_evidence || self.absent_target_create_evidence {
-            let operation = super::super::ddl_semantics::parse_ddl_operation(sql)?;
+            let operation = super::super::ddl_semantics::parse_replicated_ctas_operation_with_mode(
+                sql,
+                super::super::query_charset_context::SourceSqlMode(None),
+            )?;
             let tables = if self.present_target_create_evidence {
                 vec![crate::inventory::TableInventory {
                     name: operation.primary_object.clone(),
@@ -394,7 +407,14 @@ impl super::super::ddl_semantics::DdlSemanticInventory for RecordingSemanticInve
         }
     }
 
+    fn read_target_table_row_count(&self, _table: &str) -> Result<u64, String> {
+        Ok(self.target_row_count)
+    }
+
     fn observe_target_state(&self, _sql: &str) -> Result<String, String> {
+        if let Some(observed) = self.observed_state_override.borrow().as_ref() {
+            return Ok(observed.clone());
+        }
         Ok(self
             .create_observed_state
             .borrow()
@@ -409,6 +429,7 @@ impl super::super::ddl_semantics::DdlSemanticInventory for RecordingSemanticInve
 
 #[derive(Default)]
 struct RecordingDdlReplayJournal {
+    fail_mark_applied_once: std::cell::Cell<bool>,
     status: RefCell<Option<DdlReplayStatus>>,
     evidence: RefCell<Option<super::super::ddl_semantics::DdlSemanticEvidence>>,
     operations: std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>,
@@ -417,6 +438,7 @@ struct RecordingDdlReplayJournal {
 impl RecordingDdlReplayJournal {
     fn with_operations(operations: std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>) -> Self {
         Self {
+            fail_mark_applied_once: std::cell::Cell::new(false),
             status: RefCell::new(None),
             evidence: RefCell::new(None),
             operations,
@@ -438,6 +460,17 @@ impl DdlReplayJournal for RecordingDdlReplayJournal {
 
     fn read_status(&self, _event: &DdlEvent) -> Result<Option<DdlReplayStatus>, String> {
         Ok(*self.status.borrow())
+    }
+
+    fn account_event_identity(
+        &self,
+        mut event: DdlEvent,
+        fingerprint: &str,
+    ) -> Result<DdlEvent, String> {
+        if self.status.borrow().is_none() {
+            event.raw_sql = fingerprint.to_owned();
+        }
+        Ok(event)
     }
 
     fn read_evidence(
@@ -470,6 +503,9 @@ impl DdlReplayJournal for RecordingDdlReplayJournal {
     }
 
     fn mark_applied(&self, _event: &DdlEvent) -> Result<(), String> {
+        if self.fail_mark_applied_once.replace(false) {
+            return Err("fixture journal write failed".into());
+        }
         self.operations.borrow_mut().push("APPLIED");
         *self.status.borrow_mut() = Some(DdlReplayStatus::Applied);
         Ok(())

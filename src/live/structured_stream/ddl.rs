@@ -1,3 +1,4 @@
+use super::account_ddl::{UNLOCK_APPROVAL_ENV, handle_account_ddl};
 use super::*;
 use crate::live::ddl_semantics::{
     DDL_TRANSFORMATION_VERSION, DdlTransformation, supports_drop_columns_if_exists,
@@ -22,6 +23,37 @@ where
     J: DdlReplayJournal,
     S: DdlSemanticInventory,
 {
+    if header.next_event_position == 0
+        && let Some(query) = source_schema_ddl_query(context.state, event)
+    {
+        if !crate::statement::is_create_table_statement(&query.sql_statement) {
+            return Err(ApplyBinlogError::DdlBlocked(format!(
+                "unsupported zero-ended DDL in {}; checkpoint remains blocked",
+                context.current_file
+            )));
+        }
+        let end = context.state.recovered_query_end.ok_or_else(|| {
+            ApplyBinlogError::DdlBlocked(format!(
+                "missing physical DDL position in {}; checkpoint remains blocked",
+                context.current_file
+            ))
+        })?;
+        let pending = ddl_event_with_end(source_identity, context.current_file, header, query, end);
+        return park_untranslated_ddl(applier.executor(), journal, context, &pending);
+    }
+    if let Some(outcome) = handle_account_ddl(
+        applier.executor(),
+        journal,
+        source_identity,
+        AutomaticDdlInput {
+            context,
+            header,
+            event,
+        },
+        || std::env::var(UNLOCK_APPROVAL_ENV).ok(),
+    )? {
+        return Ok(Some(outcome));
+    }
     if let Some(outcome) = handle_automatic_ddl_event(
         applier,
         AutomaticDdlDependencies {
@@ -70,15 +102,28 @@ where
     ) else {
         return Ok(None);
     };
+    park_untranslated_ddl(executor, journal, context, &ddl_event)
+}
+
+fn park_untranslated_ddl<E, R, C>(
+    executor: &E,
+    journal: &impl DdlReplayJournal,
+    context: &mut StreamEventContext<'_, R, C>,
+    event: &DdlEvent,
+) -> Result<Option<StructuredEventOutcome>, ApplyBinlogError>
+where
+    E: TransactionalTargetExecutor,
+    C: StreamCheckpointStore,
+{
     flush_grouped_transaction(executor, context)?;
-    ensure_translation_pending(journal, &ddl_event)?;
+    ensure_translation_pending(journal, event)?;
     Err(ApplyBinlogError::DdlBlocked(format!(
         "DDL translator unavailable at {}:{}; checkpoint remains blocked",
-        ddl_event.binlog_file, ddl_event.event_start_position
+        event.binlog_file, event.event_start_position
     )))
 }
 
-fn ensure_translation_pending(
+pub(super) fn ensure_translation_pending(
     journal: &impl DdlReplayJournal,
     event: &DdlEvent,
 ) -> Result<(), ApplyBinlogError> {
@@ -371,6 +416,37 @@ where
             ensure_translation_pending(journal, ddl_event)?;
             Err(ApplyBinlogError::DdlBlocked(format!(
                 "DDL transformation evidence unavailable at {}:{}: {error}",
+                ddl_event.binlog_file, ddl_event.event_start_position
+            )))
+        }
+    }
+}
+
+pub(super) fn capture_replicated_ctas_ddl_evidence<S, J>(
+    semantic_inventory: &S,
+    journal: &J,
+    ddl_event: &DdlEvent,
+    event: &BinlogEvent,
+) -> Result<DdlSemanticEvidence, ApplyBinlogError>
+where
+    S: DdlSemanticInventory,
+    J: DdlReplayJournal,
+{
+    let status_variables = match event {
+        BinlogEvent::QueryEvent(query) => query.status_variables.as_slice(),
+        _ => &[],
+    };
+    match semantic_inventory.capture_replicated_ctas_evidence(
+        &ddl_event.raw_sql,
+        &ddl_event.binlog_file,
+        ddl_event.event_end_position,
+        status_variables,
+    ) {
+        Ok(evidence) => Ok(evidence),
+        Err(error) => {
+            ensure_translation_pending(journal, ddl_event)?;
+            Err(ApplyBinlogError::DdlBlocked(format!(
+                "replicated CTAS transformation evidence unavailable at {}:{}: {error}",
                 ddl_event.binlog_file, ddl_event.event_start_position
             )))
         }
@@ -871,6 +947,22 @@ pub(super) fn manual_ddl_event<'a>(
     event: &'a BinlogEvent,
     state: &StructuredEventState,
 ) -> Option<(&'a mysql_cdc::events::query_event::QueryEvent, DdlEvent)> {
+    let query = source_schema_ddl_query(state, event)?;
+    if automatically_handled_ddl_event(source_identity, current_file, header, event, state)
+        .is_some()
+    {
+        return None;
+    }
+    Some((
+        query,
+        ddl_event(source_identity, current_file, header, query),
+    ))
+}
+
+fn source_schema_ddl_query<'a>(
+    state: &StructuredEventState,
+    event: &'a BinlogEvent,
+) -> Option<&'a mysql_cdc::events::query_event::QueryEvent> {
     let BinlogEvent::QueryEvent(query) = event else {
         return None;
     };
@@ -895,18 +987,7 @@ pub(super) fn manual_ddl_event<'a>(
                 no_escapes.unwrap_or(false),
             )
         });
-    if !may_target_source_schema {
-        return None;
-    }
-    if automatically_handled_ddl_event(source_identity, current_file, header, event, state)
-        .is_some()
-    {
-        return None;
-    }
-    Some((
-        query,
-        ddl_event(source_identity, current_file, header, query),
-    ))
+    may_target_source_schema.then_some(query)
 }
 
 pub(super) fn resolved_ddl_outcome(event: DdlEvent) -> StructuredEventOutcome {
@@ -925,7 +1006,23 @@ pub(super) fn ddl_event(
     header: &EventHeader,
     query: &mysql_cdc::events::query_event::QueryEvent,
 ) -> DdlEvent {
-    let event_end_position = u64::from(header.next_event_position);
+    ddl_event_with_end(
+        source_identity,
+        current_file,
+        header,
+        query,
+        header.next_event_position,
+    )
+}
+
+pub(super) fn ddl_event_with_end(
+    source_identity: &str,
+    current_file: &str,
+    header: &EventHeader,
+    query: &mysql_cdc::events::query_event::QueryEvent,
+    end: u32,
+) -> DdlEvent {
+    let event_end_position = u64::from(end);
     let event_start_position = event_end_position.saturating_sub(u64::from(header.event_length));
     DdlEvent {
         source_identity: format!("{source_identity}#server-id={}", header.server_id),

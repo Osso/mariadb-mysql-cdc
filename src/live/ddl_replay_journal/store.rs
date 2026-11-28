@@ -15,6 +15,11 @@ pub trait DdlReplayJournal {
     fn ensure(&self) -> Result<(), String>;
     fn earliest_barrier(&self, source_identity: &str) -> Result<Option<JournalBarrier>, String>;
     fn read_status(&self, event: &DdlEvent) -> Result<Option<DdlReplayStatus>, String>;
+    fn account_event_identity(
+        &self,
+        event: DdlEvent,
+        fingerprint: &str,
+    ) -> Result<DdlEvent, String>;
     fn read_evidence(&self, event: &DdlEvent) -> Result<Option<DdlSemanticEvidence>, String>;
     fn record_translation_pending(&self, event: &DdlEvent) -> Result<(), String>;
     fn prepare(&self, event: &DdlEvent, evidence: &DdlSemanticEvidence) -> Result<(), String>;
@@ -49,6 +54,41 @@ impl MySqlDdlReplayJournal {
             .query_drop(target_session_init_command())
             .map_err(mysql_error)?;
         Ok(connection)
+    }
+
+    pub(crate) fn source_only_pending_transitions(
+        &self,
+        event: &DdlEvent,
+        evidence: &DdlSemanticEvidence,
+    ) -> [String; 3] {
+        let prepare = build_promote_translation_sql(&self.table, event, evidence);
+        let apply = build_transition_sql(
+            &self.table,
+            event,
+            DdlReplayStatus::Prepared,
+            DdlReplayStatus::Applied,
+        );
+        let checkpoint = build_transition_sql(
+            &self.table,
+            event,
+            DdlReplayStatus::Applied,
+            DdlReplayStatus::Checkpointed,
+        );
+        [prepare, apply, checkpoint]
+    }
+
+    pub(crate) fn source_only_barriers_for_update(
+        &self,
+        source_identity: &str,
+        file: &str,
+        xid_end: u64,
+    ) -> String {
+        let journal = quote_identifier_path(&self.table);
+        let active = active_barrier_predicate(RECOVERY_TABLE, source_identity);
+        let file = quote_sql_literal(file);
+        format!(
+            "SELECT journal.source_identity,journal.binlog_file,journal.event_start_position,journal.event_end_position,journal.status FROM {journal} journal WHERE {active} AND (journal.binlog_file<{file} OR (journal.binlog_file={file} AND journal.event_start_position<{xid_end})) ORDER BY journal.binlog_file,journal.event_start_position FOR UPDATE"
+        )
     }
 
     fn ensure_recovery_table(&self, connection: &mut Conn) -> Result<(), String> {
@@ -122,6 +162,28 @@ impl DdlReplayJournal for MySqlDdlReplayJournal {
         };
         validate_journal_event_identity(event, &row, "status")?;
         parse_status(&row.1).map(Some)
+    }
+
+    fn account_event_identity(
+        &self,
+        mut event: DdlEvent,
+        fingerprint: &str,
+    ) -> Result<DdlEvent, String> {
+        let row = self
+            .connect()?
+            .query_first::<JournalRow, _>(build_status_select_sql(&self.table, &event))
+            .map_err(mysql_error)?;
+        if let Some(row) = row {
+            if row.2 == event.raw_sql {
+                validate_journal_event_identity(&event, &row, "account identity")?;
+                return Ok(event);
+            }
+            event.raw_sql = fingerprint.to_owned();
+            validate_journal_event_identity(&event, &row, "account identity")?;
+        } else {
+            event.raw_sql = fingerprint.to_owned();
+        }
+        Ok(event)
     }
 
     fn read_evidence(&self, event: &DdlEvent) -> Result<Option<DdlSemanticEvidence>, String> {
@@ -249,6 +311,8 @@ type JournalRow = (
     String,
     String,
     String,
+    String,
+    String,
 );
 
 fn validate_journal_event_identity(
@@ -282,6 +346,12 @@ fn identity_mismatches(event: &DdlEvent, row: &JournalRow) -> Vec<&'static str> 
     }
     if row.3 != event.event_end_position {
         mismatches.push("event_end_position");
+    }
+    if row.10 != event.source_identity {
+        mismatches.push("source_identity");
+    }
+    if row.11 != event.binlog_file {
+        mismatches.push("binlog_file");
     }
     mismatches
 }
@@ -375,14 +445,21 @@ pub fn build_barrier_select_sql(
     recovery_table: &str,
     source_identity: &str,
 ) -> String {
+    let journal = quote_identifier_path(journal_table);
+    let active = active_barrier_predicate(recovery_table, source_identity);
+    format!(
+        "SELECT journal.binlog_file,journal.event_start_position,journal.status FROM {journal} journal WHERE {active} ORDER BY journal.binlog_file,journal.event_start_position LIMIT 1"
+    )
+}
+
+fn active_barrier_predicate(recovery_table: &str, source_identity: &str) -> String {
     let escaped_identity = source_identity
         .replace('=', "==")
         .replace('%', "=%")
         .replace('_', "=_");
     let pattern = format!("{escaped_identity}#server-id==%");
     format!(
-        "SELECT journal.binlog_file,journal.event_start_position,journal.status FROM {} journal WHERE journal.source_identity LIKE {} ESCAPE '=' AND journal.status IN ('translation_pending','prepared','blocked') AND NOT EXISTS (SELECT 1 FROM {} recovery WHERE recovery.status IN ('committed','verified') AND recovery.old_barrier_source_identity = journal.source_identity AND recovery.old_barrier_file = journal.binlog_file AND recovery.old_barrier_start_position = journal.event_start_position AND recovery.old_barrier_end_position = journal.event_end_position AND recovery.old_barrier_raw_sql_sha256 = SHA2(journal.raw_sql, 256)) ORDER BY journal.binlog_file,journal.event_start_position LIMIT 1",
-        quote_identifier_path(journal_table),
+        "journal.source_identity LIKE {} ESCAPE '=' AND journal.status IN ('translation_pending','prepared','blocked') AND NOT EXISTS (SELECT 1 FROM {} recovery WHERE recovery.status IN ('committed','verified') AND recovery.old_barrier_source_identity = journal.source_identity AND recovery.old_barrier_file = journal.binlog_file AND recovery.old_barrier_start_position = journal.event_start_position AND recovery.old_barrier_end_position = journal.event_end_position AND recovery.old_barrier_raw_sql_sha256 = SHA2(journal.raw_sql, 256))",
         quote_sql_literal(&pattern),
         quote_identifier_path(recovery_table),
     )
@@ -390,7 +467,7 @@ pub fn build_barrier_select_sql(
 
 pub fn build_status_select_sql(table: &str, event: &DdlEvent) -> String {
     format!(
-        "SELECT source_server_id,status,raw_sql,event_end_position,schema_name,transformation_version,generated_sql,canonical_ast,pre_state,expected_post_state FROM {} WHERE source_identity={} AND binlog_file={} AND event_start_position={} LIMIT 1",
+        "SELECT source_server_id,status,raw_sql,event_end_position,schema_name,transformation_version,generated_sql,canonical_ast,pre_state,expected_post_state,source_identity,binlog_file FROM {} WHERE source_identity={} AND binlog_file={} AND event_start_position={} LIMIT 1",
         quote_identifier_path(table),
         quote_sql_literal(&event.source_identity),
         quote_sql_literal(&event.binlog_file),
