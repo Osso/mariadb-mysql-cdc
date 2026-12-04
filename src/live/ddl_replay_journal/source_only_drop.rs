@@ -35,11 +35,7 @@ pub(super) fn query_source_only_create(
     drop: &DdlEvent,
     table: &str,
 ) -> Result<Option<SourceOnlyCreateProof>, String> {
-    let suffix = format!("#server-id={}", drop.source_server_id);
-    let identity = drop
-        .source_identity
-        .strip_suffix(&suffix)
-        .ok_or("DROP journal identity is missing its server ID suffix")?;
+    let identity = drop_stream_identity(drop)?;
     let pattern = journal_source_identity_pattern(identity);
     let sql = source_only_history_sql(journal_table);
     let params = (
@@ -58,7 +54,19 @@ pub(super) fn query_source_only_create(
         mysql::from_row_opt(row)
             .map_err(|error| format!("invalid source-only CREATE history: {error}"))
     });
-    select_source_only_create(history, drop, table)
+    select_source_only_create(history, drop, identity, table)
+}
+
+fn drop_stream_identity(event: &DdlEvent) -> Result<&str, String> {
+    split_event_identity(&event.source_identity)
+        .filter(|(_, server_id)| *server_id == event.source_server_id)
+        .map(|(identity, _)| identity)
+        .ok_or_else(|| "DROP journal identity is missing its server ID suffix".into())
+}
+
+fn split_event_identity(identity: &str) -> Option<(&str, u32)> {
+    let (stream_identity, server_id) = identity.rsplit_once("#server-id=")?;
+    Some((stream_identity, server_id.parse().ok()?))
 }
 
 fn source_only_history_sql(journal_table: &str) -> String {
@@ -78,11 +86,16 @@ fn source_only_history_sql(journal_table: &str) -> String {
 fn select_source_only_create(
     history: impl Iterator<Item = Result<HistoryRow, String>>,
     drop: &DdlEvent,
+    stream_identity: &str,
     table: &str,
 ) -> Result<Option<SourceOnlyCreateProof>, String> {
     let drop_coordinate = (drop.binlog_file.as_str(), drop.event_start_position);
     for row in history {
         let row = row?;
+        let row_identity = split_event_identity(&row.source_identity).map(|(identity, _)| identity);
+        if row_identity != Some(stream_identity) {
+            continue;
+        }
         let coordinate = (row.binlog_file.as_str(), row.event_start_position);
         if row.schema_name == drop.schema_name && row.is_source_only_create(table) {
             if coordinate < drop_coordinate {
@@ -153,7 +166,15 @@ mod tests {
     }
 
     fn select(rows: impl IntoIterator<Item = HistoryRow>) -> Option<SourceOnlyCreateProof> {
-        select_source_only_create(rows.into_iter().map(Ok), &drop_event(), "backup").unwrap()
+        select_for_drop(rows, &drop_event())
+    }
+
+    fn select_for_drop(
+        rows: impl IntoIterator<Item = HistoryRow>,
+        drop: &DdlEvent,
+    ) -> Option<SourceOnlyCreateProof> {
+        let identity = drop_stream_identity(drop).unwrap();
+        select_source_only_create(rows.into_iter().map(Ok), drop, identity, "backup").unwrap()
     }
 
     #[test]
@@ -205,6 +226,32 @@ mod tests {
         ] {
             assert_eq!(select([row]), None);
         }
+    }
+
+    #[test]
+    fn source_only_drop_requires_the_same_logical_stream() {
+        let drop = DdlEvent {
+            source_identity: "prod#server-id=1".into(),
+            ..drop_event()
+        };
+        let other_stream = HistoryRow {
+            source_identity: "prod#server-id=2#server-id=9".into(),
+            ..create()
+        };
+        assert_eq!(select_for_drop([other_stream], &drop), None);
+
+        let drop = DdlEvent {
+            source_identity: "prod#server-id=2#server-id=1".into(),
+            ..drop
+        };
+        let create = HistoryRow {
+            source_identity: "prod#server-id=2#server-id=9".into(),
+            ..create()
+        };
+        assert_eq!(
+            select_for_drop([create], &drop).unwrap().source_identity,
+            "prod#server-id=2#server-id=9"
+        );
     }
 
     #[test]
