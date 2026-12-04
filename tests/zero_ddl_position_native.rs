@@ -589,7 +589,6 @@ fn wait_for_tcp(port: u16) {
 }
 
 struct NativeDdlFixture {
-    _tls_dir: TempDir,
     ca_file: PathBuf,
     source: Container,
     target: Container,
@@ -597,6 +596,7 @@ struct NativeDdlFixture {
     target_port: u16,
     binlog_file: String,
     initial_position: u64,
+    _tls_dir: TempDir,
 }
 
 impl NativeDdlFixture {

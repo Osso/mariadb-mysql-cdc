@@ -3,10 +3,10 @@ use super::schema::{
     query_journal_constraints, query_journal_keys, query_journal_status_checks,
     query_journal_trigger_inventory, validate_journal_runtime_contract,
 };
-use super::source_only_drop::{SourceOnlyCreateProof, query_source_only_create};
+use super::source_only_drop::query_source_only_create;
 use super::{
-    DdlEvent, DdlReplayStatus, DdlSemanticEvidence, JournalBarrier, SqlStatement,
-    TargetMySqlConfig, mysql_error, target_opts, target_session_init_command,
+    DdlEvent, DdlReplayStatus, DdlSemanticEvidence, JournalBarrier, SourceOnlyCreateProof,
+    SqlStatement, TargetMySqlConfig, mysql_error, target_opts, target_session_init_command,
 };
 use crate::mysql_support::{quote_identifier_path, quote_sql_literal};
 use mysql::Conn;

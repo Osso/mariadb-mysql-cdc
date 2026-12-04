@@ -853,11 +853,7 @@ where
     let observed = semantic_inventory
         .observe_target_state_with_evidence(&ddl_event.raw_sql, &evidence)
         .map_err(ApplyBinlogError::Statement)?;
-    let proven_source_only_drop = evidence.transformation_version == SOURCE_ONLY_CTAS_DROP_VERSION
-        && evidence.generated_sql.is_none()
-        && evidence.pre_state == evidence.expected_post_state
-        && observed == evidence.expected_post_state;
-    let reconciliation = if proven_source_only_drop {
+    let reconciliation = if prepared_source_only_drop_is_unchanged(&evidence, &observed) {
         PreparedReconciliation::ProvenApplied
     } else {
         reconcile_prepared(&evidence, &observed)
@@ -885,6 +881,14 @@ where
         }
     }
     finalize_automatic_ddl_checkpoint(executor, journal, context, event, ddl_event)
+}
+
+fn prepared_source_only_drop_is_unchanged(evidence: &DdlSemanticEvidence, observed: &str) -> bool {
+    let recorded_no_op =
+        evidence.generated_sql.is_none() && evidence.pre_state == evidence.expected_post_state;
+    evidence.transformation_version == SOURCE_ONLY_CTAS_DROP_VERSION
+        && recorded_no_op
+        && observed == evidence.expected_post_state
 }
 
 pub(super) fn automatically_handled_ddl_event<'a>(

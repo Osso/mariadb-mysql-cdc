@@ -52,18 +52,18 @@ pub(super) const SOURCE_ONLY_CTAS_KIND: &str = "replicated_ctas_source_only";
 
 pub(super) fn plain_drop_table(sql: &str) -> Option<String> {
     let operation = parse_ddl_operation(sql).ok()?;
-    match operation.table_operation_ast? {
-        table_operations::TableOperation::Drop { if_exists: false } => {
-            Some(operation.primary_object)
-        }
-        _ => None,
-    }
+    is_plain_drop(&operation).then_some(operation.primary_object)
+}
+
+fn is_plain_drop(operation: &DdlOperation) -> bool {
+    matches!(
+        operation.table_operation_ast,
+        Some(table_operations::TableOperation::Drop { if_exists: false })
+    )
 }
 
 // The journal has already filtered for SQL that mentions the name.
 pub(super) fn may_create_table_name(sql: &str, table: &str, same_schema: bool) -> bool {
-    use table_operations::TableOperation;
-
     let Ok(sql) = tokenizer::strip_leading_ordinary_ddl_comments(sql) else {
         return true;
     };
@@ -79,6 +79,12 @@ pub(super) fn may_create_table_name(sql: &str, table: &str, same_schema: bool) -
     if tokens.iter().rev().skip(1).any(|token| token == ";") {
         return true;
     }
+    modeled_name_change(&tokens, sql, table, same_schema)
+}
+
+fn modeled_name_change(tokens: &[String], sql: &str, table: &str, same_schema: bool) -> bool {
+    use table_operations::TableOperation;
+
     let command = tokens.first().map(|token| token.to_ascii_uppercase());
     let operation = parse_ddl_operation(sql);
     match (command.as_deref(), operation) {
@@ -566,8 +572,10 @@ impl DdlSemanticInventory for LiveDdlSemanticInventory {
         let context = decode_query_charset_context(status_variables)
             .map_err(|error| format!("DDL SQL mode context: {error}"))?;
         let mode = SourceSqlMode(context.sql_mode);
-        plain_drop_table(sql).ok_or("not a modeled plain DROP TABLE")?;
         let operation = parse_semantic_operation_with_mode(sql, mode)?;
+        if !is_plain_drop(&operation) {
+            return Err("not a modeled plain DROP TABLE".into());
+        }
         let before = self.target_snapshot(&operation)?;
         let after = self.target_snapshot(&operation)?;
         validate_target_snapshot_consistency(&before, &after)?;
