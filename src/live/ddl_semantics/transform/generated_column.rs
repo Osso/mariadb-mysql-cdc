@@ -1,10 +1,12 @@
-// Bounded stored generated-column grammar for production ADD COLUMN clauses.
+// Bounded stored generated-column grammar for CREATE and ADD COLUMN clauses.
 //
 // Admitted source form (MariaDB `PERSISTENT` or `STORED`, optional `GENERATED ALWAYS`):
 //   AS (IF(<column> = <operand> [AND <column> = <operand>]*, <0..255>, NULL)) PERSISTENT
 //   VARCHAR(n) AS (COALESCE(<ordinary varchar column>, '')) PERSISTENT
 // IF operands are canonical unsigned integers or string literals limited to [A-Za-z0-9_].
-use super::super::model::{GeneratedOperand, ParsedStoredGeneration, ParsedStoredIfExpression};
+use super::super::model::{
+    GeneratedIfResult, GeneratedOperand, ParsedStoredGeneration, ParsedStoredIfExpression,
+};
 use super::{quote_identifier, require_identifier, tokens_match};
 
 /// Parses the generation clause starting at `index` and returns the index after
@@ -73,6 +75,7 @@ fn parse_if(
         require_keyword(tokens, quoted, index, keyword)?;
         index += 1;
     }
+    let first_reference_quoted = quoted.get(index) == Some(&true);
     let mut equalities = Vec::new();
     loop {
         let column = require_identifier(tokens, index, "generated expression column")?;
@@ -86,9 +89,20 @@ fn parse_if(
         index += 1;
     }
     require_keyword(tokens, quoted, index, ",")?;
-    let then_value = parse_integer(tokens, quoted, index + 1)?;
-    let then_value = u8::try_from(then_value)
-        .map_err(|_| format!("generated IF value {then_value} exceeds TINYINT UNSIGNED"))?;
+    let then_value = if quoted.get(index + 1) == Some(&true) {
+        if !first_reference_quoted
+            || !matches!(equalities.as_slice(), [(_, GeneratedOperand::Integer(_))])
+        {
+            return Err("generated IF column result requires one quoted integer column compared to an integer literal".into());
+        }
+        let column = require_identifier(tokens, index + 1, "generated IF result column")?;
+        GeneratedIfResult::Column(column)
+    } else {
+        let value = parse_integer(tokens, quoted, index + 1)?;
+        let value = u8::try_from(value)
+            .map_err(|_| format!("generated IF value {value} exceeds TINYINT UNSIGNED"))?;
+        GeneratedIfResult::TinyInt(value)
+    };
     index += 2;
     for keyword in [",", "NULL", ")"] {
         require_keyword(tokens, quoted, index, keyword)?;
@@ -165,7 +179,15 @@ fn render_if_sql(expression: &ParsedStoredIfExpression) -> String {
         })
         .collect::<Vec<_>>()
         .join(" AND ");
-    format!("IF({condition}, {}, NULL)", expression.then_value)
+    let result = render_if_result(&expression.then_value);
+    format!("IF({condition}, {result}, NULL)")
+}
+
+fn render_if_result(result: &GeneratedIfResult) -> String {
+    match result {
+        GeneratedIfResult::TinyInt(value) => value.to_string(),
+        GeneratedIfResult::Column(column) => quote_identifier(column),
+    }
 }
 
 /// Modeled `GENERATION_EXPRESSION`; native COALESCE normalization needs server proof.
@@ -195,16 +217,24 @@ fn mysql_if_expression(expression: &ParsedStoredIfExpression) -> String {
     } else {
         format!("({})", predicates.join(" and "))
     };
-    format!("if({condition},{},NULL)", expression.then_value)
+    let result = render_if_result(&expression.then_value);
+    format!("if({condition},{result},NULL)")
 }
 
 pub(crate) fn referenced_columns(expression: &ParsedStoredGeneration) -> Vec<&str> {
     match expression {
-        ParsedStoredGeneration::If(expression) => expression
-            .equalities
-            .iter()
-            .map(|(column, _)| column.as_str())
-            .collect(),
+        ParsedStoredGeneration::If(expression) => {
+            let then_column = match &expression.then_value {
+                GeneratedIfResult::TinyInt(_) => None,
+                GeneratedIfResult::Column(column) => Some(column.as_str()),
+            };
+            expression
+                .equalities
+                .iter()
+                .map(|(column, _)| column.as_str())
+                .chain(then_column)
+                .collect()
+        }
         ParsedStoredGeneration::CoalesceEmpty { column } => vec![column.as_str()],
     }
 }

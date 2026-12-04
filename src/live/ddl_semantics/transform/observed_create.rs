@@ -1,7 +1,8 @@
 // Typed grammar for observed facet, storefront, reader-memory, and assistant-quality CREATE
 // statements.
 use super::super::model::{
-    ParsedCheckConstraintAst, ParsedCreateColumnAst, ParsedCreateForeignKeyAst, ParsedIndexAst,
+    GeneratedIfResult, GeneratedOperand, ParsedCheckConstraintAst, ParsedCreateColumnAst,
+    ParsedCreateForeignKeyAst, ParsedIndexAst, ParsedStoredGeneration,
 };
 use super::*;
 
@@ -121,7 +122,7 @@ fn parse_with_mode_and_ctas_surface(
     if parser.position != parser.tokens.len() {
         return Err("unmodeled CREATE tail".into());
     }
-    bind_generated_create_references(&mut columns)?;
+    bind_generated_create_references(&mut columns, &primary_key)?;
     validate_definitions(
         &columns,
         &primary_key,
@@ -212,7 +213,10 @@ fn validate_definitions(
     Ok(())
 }
 
-fn bind_generated_create_references(columns: &mut [ParsedCreateColumnAst]) -> Result<(), String> {
+fn bind_generated_create_references(
+    columns: &mut [ParsedCreateColumnAst],
+    primary_key: &[String],
+) -> Result<(), String> {
     if !columns.iter().any(|column| column.generated.is_some()) {
         return Ok(());
     }
@@ -221,23 +225,42 @@ fn bind_generated_create_references(columns: &mut [ParsedCreateColumnAst]) -> Re
         let Some(expression) = &mut column.generated else {
             continue;
         };
-        let super::super::model::ParsedStoredGeneration::If(expression) = expression else {
+        let ParsedStoredGeneration::If(expression) = expression else {
             return Err("stored COALESCE is modeled only for ALTER ADD COLUMN".into());
         };
+        if primary_key
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(&column.name))
+        {
+            return Err(format!(
+                "generated column {} cannot be a primary key",
+                column.name
+            ));
+        }
         for (reference, operand) in &mut expression.equalities {
-            *reference =
-                bind_generated_create_reference(&declarations, &column.name, reference, operand)?;
+            let referenced = find_ordinary_create_column(&declarations, &column.name, reference)?;
+            validate_create_predicate(referenced, &column.name, operand)?;
+            *reference = referenced.name.clone();
+        }
+        if let GeneratedIfResult::Column(reference) = &mut expression.then_value {
+            let referenced = find_ordinary_create_column(&declarations, &column.name, reference)?;
+            if referenced.column_type != column.column_type {
+                return Err(format!(
+                    "generated IF result {reference} must have type {}",
+                    column.column_type
+                ));
+            }
+            *reference = referenced.name.clone();
         }
     }
     Ok(())
 }
 
-fn bind_generated_create_reference(
-    columns: &[ParsedCreateColumnAst],
+fn find_ordinary_create_column<'a>(
+    columns: &'a [ParsedCreateColumnAst],
     generated_name: &str,
     reference: &str,
-    operand: &super::super::model::GeneratedOperand,
-) -> Result<String, String> {
+) -> Result<&'a ParsedCreateColumnAst, String> {
     let referenced = columns
         .iter()
         .find(|column| column.name.eq_ignore_ascii_case(reference))
@@ -249,22 +272,31 @@ fn bind_generated_create_reference(
             "generated column {generated_name} references non-ordinary column {reference}"
         ));
     }
+    Ok(referenced)
+}
+
+fn validate_create_predicate(
+    referenced: &ParsedCreateColumnAst,
+    generated_name: &str,
+    operand: &GeneratedOperand,
+) -> Result<(), String> {
     let compatible = match operand {
-        super::super::model::GeneratedOperand::String(_) => matches!(
+        GeneratedOperand::String(_) => matches!(
             referenced.column_type.split('(').next(),
             Some("char" | "varchar")
         ),
-        super::super::model::GeneratedOperand::Integer(_) => matches!(
+        GeneratedOperand::Integer(_) => matches!(
             referenced.column_type.split(' ').next(),
             Some("tinyint" | "smallint" | "mediumint" | "int" | "bigint")
         ),
     };
     if !compatible {
         return Err(format!(
-            "generated column {generated_name} has incompatible reference {reference}"
+            "generated column {generated_name} has incompatible reference {}",
+            referenced.name
         ));
     }
-    Ok(referenced.name.clone())
+    Ok(())
 }
 
 fn validate_foreign_keys(
@@ -888,6 +920,70 @@ pub(super) fn remove_ordinary_comments_with_mode(
 mod tests {
     use super::super::super::model::CheckPredicate;
     use super::*;
+
+    const PASS_IT_ON_POSTS: &str =
+        include_str!("../../../../fixtures/ddl/create-pass-it-on-posts.sql");
+
+    #[test]
+    fn pass_it_on_posts_create_translates_stored_if_column() {
+        let sql = crate::live::ddl_semantics::translate_ddl(PASS_IT_ON_POSTS, &[])
+            .expect("translate exact CREATE")
+            .target_sql
+            .expect("target CREATE");
+        assert!(sql.contains("GENERATED ALWAYS AS (IF(`is_active` = 1, `user_id`, NULL)) STORED"));
+        assert!(sql.contains("UNIQUE KEY `uk_piop_theme_live_user` (`theme_id`, `live_user_id`)"));
+    }
+
+    #[test]
+    fn pass_it_on_posts_create_normalizes_stored_and_rejects_unsafe_if_results() {
+        use crate::live::ddl_semantics::translate_ddl;
+        let source = PASS_IT_ON_POSTS.replace("PERSISTENT", "STORED");
+        assert_eq!(
+            translate_ddl(&source, &[]).unwrap().target_sql,
+            translate_ddl(PASS_IT_ON_POSTS, &[]).unwrap().target_sql
+        );
+        for (from, to, expected_error) in [
+            (", `user_id`, NULL", ", RAND(), NULL", "not an integer"),
+            (", `user_id`, NULL", ", `id`, NULL", "non-ordinary column"),
+            (
+                ", `user_id`, NULL",
+                ", `live_user_id`, NULL",
+                "non-ordinary column",
+            ),
+            (", `user_id`, NULL", ", `missing`, NULL", "unknown column"),
+            (
+                ", `user_id`, NULL",
+                ", `is_active`, NULL",
+                "must have type int unsigned",
+            ),
+            ("`is_active` =", "`reason` =", "incompatible reference"),
+            ("PERSISTENT", "VIRTUAL", "must be PERSISTENT or STORED"),
+            (", NULL)) PERSISTENT", ", 0)) PERSISTENT", "expected NULL"),
+        ] {
+            let source = PASS_IT_ON_POSTS.replace(from, to);
+            assert!(
+                translate_ddl(&source, &[])
+                    .unwrap_err()
+                    .contains(expected_error),
+                "{to}"
+            );
+        }
+    }
+
+    #[test]
+    fn pass_it_on_posts_create_accepts_comments_and_persistent_with_literal_result() {
+        let source = PASS_IT_ON_POSTS
+            .replace(
+                "`live_user_id` INT UNSIGNED",
+                "`live_user_id` TINYINT UNSIGNED",
+            )
+            .replace(", `user_id`, NULL", ", 1, NULL");
+        let sql = crate::live::ddl_semantics::translate_ddl(&source, &[])
+            .expect("ordinary comments and PERSISTENT with the supported IF result")
+            .target_sql
+            .unwrap();
+        assert!(sql.contains("GENERATED ALWAYS AS (IF(`is_active` = 1, 1, NULL)) STORED"));
+    }
 
     #[test]
     fn rank_snapshot_create_accepts_empty_current_timestamp_precision() {

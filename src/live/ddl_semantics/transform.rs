@@ -1,8 +1,8 @@
 use super::model::{
-    ParsedAddColumnAst, ParsedAlterAlgorithm, ParsedAlterClause, ParsedAlterLock,
-    ParsedAlterTableAst, ParsedColumnDefault, ParsedCreateColumnAst, ParsedCreateTableAst,
-    ParsedDropColumnAst, ParsedDropIndexAst, ParsedIndexAst, ParsedIndexKeyPart,
-    ParsedStoredGeneration,
+    GeneratedIfResult, ParsedAddColumnAst, ParsedAlterAlgorithm, ParsedAlterClause,
+    ParsedAlterLock, ParsedAlterTableAst, ParsedColumnDefault, ParsedCreateColumnAst,
+    ParsedCreateTableAst, ParsedDropColumnAst, ParsedDropIndexAst, ParsedIndexAst,
+    ParsedIndexKeyPart, ParsedStoredGeneration,
 };
 use super::tokenizer::{
     ddl_contains_comments, ddl_contains_comments_with_mode, split_leading_mysql_line_comments,
@@ -2478,6 +2478,11 @@ fn parse_column_definition_clause(
         literals,
         &column_type,
     )?;
+    if let Some(ParsedStoredGeneration::If(expression)) = &generated
+        && matches!(expression.then_value, GeneratedIfResult::Column(_))
+    {
+        return Err("generated IF column result is modeled only for CREATE TABLE".into());
+    }
     let options =
         parse_observed_column_options(tokens, quoted_flags, options_start, literals, &column_type)?;
     if generated.is_some()
@@ -2528,7 +2533,10 @@ fn parse_optional_stored_generation(
     let (expression, next) =
         generated_column::parse_stored_generation(tokens, quoted_flags, index, literals)?;
     let compatible = match &expression {
-        ParsedStoredGeneration::If(_) => column_type == "tinyint unsigned",
+        ParsedStoredGeneration::If(expression) => match expression.then_value {
+            GeneratedIfResult::TinyInt(_) => column_type == "tinyint unsigned",
+            GeneratedIfResult::Column(_) => column_type == "int unsigned",
+        },
         ParsedStoredGeneration::CoalesceEmpty { .. } => column_type.starts_with("varchar("),
     };
     if !compatible {

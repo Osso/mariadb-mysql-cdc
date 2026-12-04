@@ -365,10 +365,22 @@ fn translate_ddl_with_provenance(
     }
     match provenance {
         DdlTranslationProvenance::ModeledPlanner => transform_generated_schema_ddl(sql),
-        DdlTranslationProvenance::Streamed => {
-            Err("streamed DDL family is unsupported without an existing parsed model".to_string())
-        }
+        DdlTranslationProvenance::Streamed => Err(unsupported_streamed_ddl(sql)),
     }
+}
+
+fn unsupported_streamed_ddl(sql: &str) -> String {
+    if let Ok((tokens, quoted)) = tokenizer::tokenize_ddl_with_quoted_flags_mode(sql, false)
+        && let [command, kind, ..] = tokens.as_slice()
+        && !quoted[0]
+        && !quoted[1]
+        && command.eq_ignore_ascii_case("CREATE")
+        && kind.eq_ignore_ascii_case("TABLE")
+        && let Err(error) = transform::parse_fixture_create_table(sql)
+    {
+        return format!("unsupported CREATE TABLE: {error}");
+    }
+    "streamed DDL family is unsupported without an existing parsed model".to_string()
 }
 
 fn translate_index_ddl(

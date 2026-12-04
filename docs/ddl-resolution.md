@@ -233,7 +233,11 @@ not a converged no-op in this slice.
 
 The basic DDL matrix is the source of truth for current capability and proof.
 Unsupported CREATE statements remain `translation_pending`; their journal row,
-coordinate, and checkpoint must not be edited manually.
+coordinate, and checkpoint must not be edited manually. For the bounded stored
+`IF` with a column result, see the [CREATE contract](specs/ddl-transformation.md#current-implemented-slice).
+The local fixture exercises the normal CREATE journal path and the structured
+INSERT and UPDATE paths. Use the CREATE parser error in the stream log to
+diagnose an unsupported expression; the durable pending marker is unchanged.
 
 ### Row-binlog `CREATE TABLE ... SELECT` recovery
 

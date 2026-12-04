@@ -161,7 +161,13 @@ pub enum GeneratedOperand {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ParsedStoredIfExpression {
     pub equalities: Vec<(String, GeneratedOperand)>,
-    pub then_value: u8,
+    pub then_value: GeneratedIfResult,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum GeneratedIfResult {
+    TinyInt(u8),
+    Column(String),
 }
 
 /// Bounded stored expressions; never an arbitrary SQL expression.
