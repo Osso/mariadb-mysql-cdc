@@ -239,6 +239,13 @@ The local fixture exercises the normal CREATE journal path and the structured
 INSERT and UPDATE paths. Use the CREATE parser error in the stream log to
 diagnose an unsupported expression; the durable pending marker is unchanged.
 
+For the subsequent `pass_it_on_posts` ALTER, the same marker meant the ALTER
+parser rejected ordinary interior comments in combination with an explicit
+algorithm. The refusal happened before a target schema read or SQL execution.
+The [bounded INSTANT ADD contract](specs/ddl-transformation.md#current-implemented-slice)
+now admits that combination without relaxing any algorithm or guard. Do not
+strip or substitute `ALGORITHM=INSTANT` to recover the event.
+
 ### Row-binlog `CREATE TABLE ... SELECT` recovery
 
 The automatic replicated CTAS contract, full-group validation, restart behavior,

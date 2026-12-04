@@ -2079,31 +2079,37 @@ pub fn parse_production_alter_table_ast_with_mode(
     let literals = extract_single_quoted_literals_with_mode(source_sql, mode)?;
     let (clauses, algorithm, lock) =
         parse_production_alter_body(&tokens, &quoted_flags, &table, literals)?;
-    if ordinary_comments
-        && (algorithm.is_some()
-            || lock.is_some()
-            || !clauses.iter().all(|clause| {
-                matches!(
-                    clause,
-                    ParsedAlterClause::ModifyColumn(_)
-                        | ParsedAlterClause::ChangeColumn { .. }
-                        | ParsedAlterClause::AlterColumnDefault { .. }
-                        | ParsedAlterClause::AddColumn(_)
-                        | ParsedAlterClause::RenameColumn { .. }
-                        | ParsedAlterClause::DropIndex(_)
-                )
-            }))
-    {
-        return Err(
-            "interior ALTER comments are unsupported for these clauses or options".to_string(),
-        );
-    }
-    Ok(ParsedAlterTableAst {
+    let ast = ParsedAlterTableAst {
         table,
         clauses,
         algorithm,
         lock,
-    })
+    };
+    if ordinary_comments && !supports_interior_alter_comments(&ast) {
+        return Err(
+            "interior ALTER comments are unsupported for these clauses or options".to_string(),
+        );
+    }
+    Ok(ast)
+}
+
+fn supports_interior_alter_comments(ast: &ParsedAlterTableAst) -> bool {
+    if supports_instant_add_columns(ast) {
+        return true;
+    }
+    ast.algorithm.is_none()
+        && ast.lock.is_none()
+        && ast.clauses.iter().all(|clause| {
+            matches!(
+                clause,
+                ParsedAlterClause::ModifyColumn(_)
+                    | ParsedAlterClause::ChangeColumn { .. }
+                    | ParsedAlterClause::AlterColumnDefault { .. }
+                    | ParsedAlterClause::AddColumn(_)
+                    | ParsedAlterClause::RenameColumn { .. }
+                    | ParsedAlterClause::DropIndex(_)
+            )
+        })
 }
 
 fn parse_production_alter_body(

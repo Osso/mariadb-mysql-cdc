@@ -73,6 +73,34 @@ fn instant_add_supports_other_tables_and_single_or_mixed_modeled_columns() {
 }
 
 #[test]
+fn pass_it_on_posts_instant_add_preserves_exact_alter_with_interleaved_comments() {
+    let source = include_str!("../../../../fixtures/ddl/alter-pass-it-on-posts.sql");
+    let without_interior_comments = source
+        .lines()
+        .filter(|line| !line.starts_with("    -- "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let expected = transform_production_alter_table(&without_interior_comments)
+        .expect("the identical ALTER without interior comments is already supported");
+    let actual = transform_production_alter_table(source)
+        .expect("interleaved ordinary comments must not block the INSTANT ALTER");
+    assert_eq!(actual, expected);
+    assert_eq!(
+        actual.target_sql.as_deref(),
+        Some(concat!(
+            "-- Apply before merging: PassItOnPostsManager reads and writes these columns on every post.\n",
+            "ALTER TABLE `pass_it_on_posts` ",
+            "ADD COLUMN `reason_status` TINYINT UNSIGNED NOT NULL DEFAULT 1 AFTER `reason`, ",
+            "ADD COLUMN `reason_flag` VARCHAR(16) NULL DEFAULT NULL AFTER `reason_status`, ",
+            "ADD COLUMN `reason_retry_time` DATETIME NULL DEFAULT NULL AFTER `reason_flag`, ",
+            "ADD COLUMN `reason_check_attempts` TINYINT UNSIGNED NOT NULL DEFAULT 0 AFTER `reason_retry_time`, ",
+            "ADD COLUMN `moderation` TINYINT UNSIGNED NOT NULL DEFAULT 0 AFTER `is_hidden`, ",
+            "ALGORITHM=INSTANT",
+        ))
+    );
+}
+
+#[test]
 fn instant_add_rejects_unsupported_options_clauses_and_comments() {
     for sql in [
         "ALTER TABLE releases ADD COLUMN indexed_at DATETIME NULL DEFAULT NULL, ALGORITHM=INSTANT, LOCK=NONE",
@@ -84,7 +112,10 @@ fn instant_add_rejects_unsupported_options_clauses_and_comments() {
         "ALTER TABLE releases ADD COLUMN indexed_at DATETIME NULL DEFAULT NULL, ALGORITHM=DEFAULT",
         "ALTER TABLE releases ADD COLUMN indexed_at DATETIME NULL DEFAULT NULL, ALGORITHM=INSTANT, ALGORITHM=INSTANT",
         "ALTER TABLE releases ADD COLUMN indexed_at DATETIME NULL DEFAULT NULL, LOCK=NONE",
-        "ALTER TABLE releases ADD COLUMN indexed_at DATETIME /* inert */ NULL DEFAULT NULL, ALGORITHM=INSTANT",
+        "ALTER TABLE releases ADD COLUMN indexed_at DATETIME /*!80000 NOT */ NULL DEFAULT NULL, ALGORITHM=INSTANT",
+        "ALTER TABLE releases ADD COLUMN indexed_at DATETIME /*M!100000 NOT */ NULL DEFAULT NULL, ALGORITHM=INSTANT",
+        "ALTER TABLE releases ADD COLUMN indexed_at DATETIME /*+ hint */ NULL DEFAULT NULL, ALGORITHM=INSTANT",
+        "ALTER TABLE releases ADD COLUMN indexed_at DATETIME /* inert */ NULL DEFAULT NULL, ALGORITHM=INPLACE, LOCK=NONE",
     ] {
         assert!(
             !supports_production_alter_table(sql),

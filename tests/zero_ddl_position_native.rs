@@ -727,29 +727,77 @@ fn stored_if_column_create_and_row_events_replay() {
                    LOCATE('pass_it_on_posts', raw_sql) > 0 FROM cdc.ddl_replay_journal;";
     let stream = wait_for_target_result(stream, target, journal, "checkpointed\t1\t1");
 
-    let row = "SELECT is_active, live_user_id, reason, update_time FROM zero_ddl_fixture.pass_it_on_posts WHERE id=1;";
-    assert_eq!(
-        source.sql("root", ROOT_PASSWORD, row).trim(),
-        "1\t4000000001\tfirst\tNULL"
-    );
-    let stream = wait_for_target_result(stream, target, row, "1\t4000000001\tfirst\tNULL");
-
+    let original_row = "SELECT is_active, live_user_id, reason, update_time FROM zero_ddl_fixture.pass_it_on_posts WHERE id=1;";
+    let stream = wait_for_target_result(stream, target, original_row, "1\t4000000001\tfirst\tNULL");
+    let alter = include_str!("../fixtures/ddl/alter-pass-it-on-posts.sql");
     source.sql(
         "root",
         ROOT_PASSWORD,
-        "UPDATE zero_ddl_fixture.pass_it_on_posts SET is_active=0, reason='removed', update_time='2026-01-01 01:02:03' WHERE id=1;",
+        &format!("USE zero_ddl_fixture;\n{};\n", alter.trim_end()),
     );
-    assert_eq!(
-        source.sql("root", ROOT_PASSWORD, row).trim(),
-        "0\tNULL\tremoved\t2026-01-01 01:02:03"
+    let alter_journal = "SELECT status, RIGHT(generated_sql, 17), LOCATE('-- Defaults to pending', raw_sql) > 0 \
+                         FROM cdc.ddl_replay_journal WHERE raw_sql LIKE '%ADD COLUMN IF NOT EXISTS `reason_status`%';";
+    let stream = wait_for_target_result(
+        stream,
+        target,
+        alter_journal,
+        "checkpointed\tALGORITHM=INSTANT\t1",
     );
-    let stream =
-        wait_for_target_result(stream, target, row, "0\tNULL\tremoved\t2026-01-01 01:02:03");
+    assert_pass_it_on_posts_layout(source, target);
+    let stream = replay_pass_it_on_posts_rows(stream, source, target);
     stop_running_stream(
         stream,
         Duration::ZERO,
         "after stored generated-column UPDATE",
     );
+}
+
+fn assert_pass_it_on_posts_layout(source: &Container, target: &Container) {
+    let columns = "SELECT GROUP_CONCAT(column_name ORDER BY ordinal_position) \
+                   FROM information_schema.columns WHERE table_schema='zero_ddl_fixture' AND table_name='pass_it_on_posts';";
+    let expected = "id,theme_id,user_id,reason,reason_status,reason_flag,reason_retry_time,reason_check_attempts,is_active,is_hidden,moderation,live_user_id,create_time,update_time";
+    for db in [source, target] {
+        assert_eq!(db.sql("root", ROOT_PASSWORD, columns).trim(), expected);
+    }
+    let mysql_versions = "SELECT TOTAL_ROW_VERSIONS FROM information_schema.innodb_tables WHERE NAME='zero_ddl_fixture/pass_it_on_posts';";
+    assert_eq!(
+        target.sql("root", ROOT_PASSWORD, mysql_versions).trim(),
+        "1"
+    );
+}
+
+fn replay_pass_it_on_posts_rows(stream: Child, source: &Container, target: &Container) -> Child {
+    let row_fields = "is_active, live_user_id, reason, reason_status, reason_flag, reason_retry_time, reason_check_attempts, moderation, update_time";
+    let first_row =
+        format!("SELECT {row_fields} FROM zero_ddl_fixture.pass_it_on_posts WHERE id=1;");
+    let expected_defaults = "1\t4000000001\tfirst\t1\tNULL\tNULL\t0\t0\tNULL";
+    for db in [source, target] {
+        assert_eq!(
+            db.sql("root", ROOT_PASSWORD, &first_row).trim(),
+            expected_defaults
+        );
+    }
+    source.sql(
+        "root",
+        ROOT_PASSWORD,
+        "INSERT INTO zero_ddl_fixture.pass_it_on_posts \
+         (theme_id,user_id,reason,reason_status,reason_flag,reason_retry_time,reason_check_attempts,moderation) \
+         VALUES (7,4000000002,'checked',0,'spam','2026-01-01 00:00:01',3,2);",
+    );
+    let row = format!("SELECT {row_fields} FROM zero_ddl_fixture.pass_it_on_posts WHERE id=2;");
+    let inserted = "1\t4000000002\tchecked\t0\tspam\t2026-01-01 00:00:01\t3\t2\tNULL";
+    assert_eq!(source.sql("root", ROOT_PASSWORD, &row).trim(), inserted);
+    let stream = wait_for_target_result(stream, target, &row, inserted);
+    source.sql(
+        "root",
+        ROOT_PASSWORD,
+        "UPDATE zero_ddl_fixture.pass_it_on_posts SET is_active=0, reason='removed', reason_status=1, \
+         reason_flag='other', reason_retry_time='2026-01-01 00:00:02', reason_check_attempts=4, moderation=1, \
+         update_time='2026-01-01 01:02:03' WHERE id=2;",
+    );
+    let updated = "0\tNULL\tremoved\t1\tother\t2026-01-01 00:00:02\t4\t1\t2026-01-01 01:02:03";
+    assert_eq!(source.sql("root", ROOT_PASSWORD, &row).trim(), updated);
+    wait_for_target_result(stream, target, &row, updated)
 }
 
 fn wait_for_target_result(
