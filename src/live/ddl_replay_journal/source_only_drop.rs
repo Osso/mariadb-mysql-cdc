@@ -62,9 +62,8 @@ fn select_source_only_create(
     let drop_coordinate = (drop.binlog_file.as_str(), drop.event_start_position);
     for row in history {
         let row = row?;
-        let same_schema = row.schema_name == drop.schema_name;
         let coordinate = (row.binlog_file.as_str(), row.event_start_position);
-        if same_schema && row.is_source_only_create(table) {
+        if row.schema_name == drop.schema_name && row.is_source_only_create(table) {
             if coordinate < drop_coordinate {
                 return Ok(Some(BinlogCoordinate {
                     file: row.binlog_file,
@@ -74,6 +73,7 @@ fn select_source_only_create(
             continue;
         }
         let sql = row.generated_sql.as_deref().unwrap_or(&row.raw_sql);
+        let same_schema = row.schema_name.eq_ignore_ascii_case(&drop.schema_name);
         if may_create_table_name(sql, table, same_schema) {
             return Ok(None);
         }

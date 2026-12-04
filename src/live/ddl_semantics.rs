@@ -67,10 +67,10 @@ pub(super) fn may_create_table_name(sql: &str, table: &str, same_schema: bool) -
     let Ok(sql) = tokenizer::strip_leading_ordinary_ddl_comments(sql) else {
         return true;
     };
-    if ["/*!", "/*M!", "/*m!"]
+    let active_comment = ["/*!", "/*M!", "/*m!"]
         .iter()
-        .any(|marker| sql.contains(marker))
-    {
+        .any(|marker| sql.contains(marker));
+    if active_comment || sql.contains('\\') {
         return true;
     }
     let Ok(tokens) = tokenizer::tokenize_ddl(sql) else {
@@ -563,7 +563,9 @@ impl DdlSemanticInventory for LiveDdlSemanticInventory {
         sql: &str,
         status_variables: &[u8],
     ) -> Result<DdlSemanticEvidence, String> {
-        let mode = SourceSqlMode(decode_query_charset_context(status_variables)?.sql_mode);
+        let context = decode_query_charset_context(status_variables)
+            .map_err(|error| format!("DDL SQL mode context: {error}"))?;
+        let mode = SourceSqlMode(context.sql_mode);
         plain_drop_table(sql).ok_or("not a modeled plain DROP TABLE")?;
         let operation = parse_semantic_operation_with_mode(sql, mode)?;
         let before = self.target_snapshot(&operation)?;
