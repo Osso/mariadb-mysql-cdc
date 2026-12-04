@@ -1,5 +1,8 @@
+use super::super::transform::transform_production_alter_table_with_target;
 use super::*;
 
+const PASS_IT_ON_POSTS_INSTANT_ADD: &str =
+    include_str!("../../../../fixtures/ddl/alter-pass-it-on-posts.sql");
 const RELEASES_INSTANT_ADD: &str = "/* inert */ ALTER TABLE releases ADD COLUMN free_read_start DATETIME NULL DEFAULT NULL, ADD COLUMN free_read_end DATETIME NULL DEFAULT NULL, ALGORITHM=INSTANT";
 
 #[test]
@@ -74,7 +77,7 @@ fn instant_add_supports_other_tables_and_single_or_mixed_modeled_columns() {
 
 #[test]
 fn pass_it_on_posts_instant_add_preserves_exact_alter_with_interleaved_comments() {
-    let source = include_str!("../../../../fixtures/ddl/alter-pass-it-on-posts.sql");
+    let source = PASS_IT_ON_POSTS_INSTANT_ADD;
     let without_interior_comments = source
         .lines()
         .filter(|line| !line.starts_with("    -- "))
@@ -101,6 +104,56 @@ fn pass_it_on_posts_instant_add_preserves_exact_alter_with_interleaved_comments(
 }
 
 #[test]
+fn guarded_instant_add_with_matching_positions_is_a_noop() {
+    let target = pass_it_on_posts_after_instant_add();
+    let sql = PASS_IT_ON_POSTS_INSTANT_ADD;
+
+    let transformation = transform_production_alter_table_with_target(sql, &target)
+        .expect("matching guarded additions must not require SQL");
+    assert_eq!(transformation.target_sql, None);
+    let operation = parse_ddl_operation(sql).unwrap();
+    let evidence = build_semantic_evidence(&operation, &target, &target).unwrap();
+    assert_eq!(evidence.pre_state, evidence.expected_post_state);
+}
+
+#[test]
+fn guarded_instant_add_with_misplaced_moderation_blocks() {
+    let mut target = pass_it_on_posts_after_instant_add();
+    let columns = &mut target.inventory.tables[0].columns;
+    let moderation = columns
+        .iter()
+        .position(|column| column.name == "moderation")
+        .unwrap();
+    columns[moderation..].rotate_left(1);
+    for (index, column) in columns.iter_mut().enumerate() {
+        column.ordinal_position = (index + 1) as u32;
+    }
+
+    let sql = PASS_IT_ON_POSTS_INSTANT_ADD;
+    let error = transform_production_alter_table_with_target(sql, &target)
+        .expect_err("misplaced moderation must block the ALTER instead of emitting SQL");
+    assert!(error.contains("`moderation` position mismatch"), "{error}");
+    let operation = parse_ddl_operation(sql).unwrap();
+    let evidence_error = build_semantic_evidence(&operation, &target, &target).unwrap_err();
+    assert_eq!(evidence_error, error);
+}
+
+#[test]
+fn guarded_instant_add_resolves_repeated_after_anchors_in_clause_order() {
+    let sql = "ALTER TABLE releases ADD COLUMN IF NOT EXISTS first_at DATETIME AFTER handle, \
+               ADD COLUMN IF NOT EXISTS second_at DATETIME AFTER handle, ALGORITHM=INSTANT";
+    let target = expected_with_columns(
+        &target_snapshot("releases"),
+        &[
+            ("second_at", "datetime", "datetime", true, None),
+            ("first_at", "datetime", "datetime", true, None),
+        ],
+    );
+    let transformation = transform_production_alter_table_with_target(sql, &target).unwrap();
+    assert_eq!(transformation.target_sql, None);
+}
+
+#[test]
 fn instant_add_rejects_unsupported_options_clauses_and_comments() {
     for sql in [
         "ALTER TABLE releases ADD COLUMN indexed_at DATETIME NULL DEFAULT NULL, ALGORITHM=INSTANT, LOCK=NONE",
@@ -112,6 +165,8 @@ fn instant_add_rejects_unsupported_options_clauses_and_comments() {
         "ALTER TABLE releases ADD COLUMN indexed_at DATETIME NULL DEFAULT NULL, ALGORITHM=DEFAULT",
         "ALTER TABLE releases ADD COLUMN indexed_at DATETIME NULL DEFAULT NULL, ALGORITHM=INSTANT, ALGORITHM=INSTANT",
         "ALTER TABLE releases ADD COLUMN indexed_at DATETIME NULL DEFAULT NULL, LOCK=NONE",
+        "ALTER TABLE releases ADD COLUMN indexed_at DATETIME # inert\n NULL DEFAULT NULL, ALGORITHM=INSTANT",
+        "ALTER TABLE releases ADD COLUMN indexed_at DATETIME /* inert */ NULL DEFAULT NULL, ALGORITHM=INSTANT",
         "ALTER TABLE releases ADD COLUMN indexed_at DATETIME /*!80000 NOT */ NULL DEFAULT NULL, ALGORITHM=INSTANT",
         "ALTER TABLE releases ADD COLUMN indexed_at DATETIME /*M!100000 NOT */ NULL DEFAULT NULL, ALGORITHM=INSTANT",
         "ALTER TABLE releases ADD COLUMN indexed_at DATETIME /*+ hint */ NULL DEFAULT NULL, ALGORITHM=INSTANT",
@@ -126,6 +181,48 @@ fn instant_add_rejects_unsupported_options_clauses_and_comments() {
             "transformed unsupported INSTANT ALTER: {sql}"
         );
     }
+}
+
+fn pass_it_on_posts_after_instant_add() -> SemanticSchemaSnapshot {
+    let mut target = expected_with_columns(
+        &target_snapshot("pass_it_on_posts"),
+        &[
+            ("reason", "varchar(255)", "varchar", true, None),
+            (
+                "reason_status",
+                "tinyint unsigned",
+                "tinyint",
+                false,
+                Some("1"),
+            ),
+            ("reason_flag", "varchar(16)", "varchar", true, None),
+            ("reason_retry_time", "datetime", "datetime", true, None),
+            (
+                "reason_check_attempts",
+                "tinyint unsigned",
+                "tinyint",
+                false,
+                Some("0"),
+            ),
+            ("is_hidden", "tinyint unsigned", "tinyint", false, Some("0")),
+            (
+                "moderation",
+                "tinyint unsigned",
+                "tinyint",
+                false,
+                Some("0"),
+            ),
+            ("create_time", "datetime", "datetime", true, None),
+        ],
+    );
+    let flag = target.inventory.tables[0]
+        .columns
+        .iter_mut()
+        .find(|column| column.name == "reason_flag")
+        .unwrap();
+    flag.character_set = Some("utf8mb4".to_string());
+    flag.collation = Some("utf8mb4_unicode_ci".to_string());
+    target
 }
 
 fn target_snapshot(table_name: &str) -> SemanticSchemaSnapshot {

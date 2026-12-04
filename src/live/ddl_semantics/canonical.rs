@@ -1,8 +1,8 @@
 use super::super::ddl_replay_journal::DdlFamily;
 use super::model::{
-    DdlObjectKind, DdlOperation, DdlSemanticEvidence, ParsedAddColumnAst, ParsedAlterClause,
-    ParsedAlterTableAst, ParsedColumnDefault, ParsedCreateTableAst, ParsedIndexAst,
-    ParsedIndexKeyPart, SemanticSchemaSnapshot,
+    DdlObjectKind, DdlOperation, DdlSemanticEvidence, ParsedAddColumnAst, ParsedAlterAlgorithm,
+    ParsedAlterClause, ParsedAlterTableAst, ParsedColumnDefault, ParsedCreateTableAst,
+    ParsedIndexAst, ParsedIndexKeyPart, SemanticSchemaSnapshot,
 };
 use serde_json::json;
 
@@ -995,6 +995,9 @@ pub(super) fn validate_guarded_clause_pre_state(
         return Err("guarded ALTER final additions exist but dropped index remains".into());
     }
     if guarded > 0 && present == guarded {
+        if ast.algorithm == Some(ParsedAlterAlgorithm::Instant) {
+            validate_guarded_instant_add_positions(target, ast)?;
+        }
         let mut final_state = target.clone();
         for clause in ast
             .clauses
@@ -1015,6 +1018,41 @@ pub(super) fn validate_guarded_clause_pre_state(
         "guarded ALTER TABLE target `{}` has partial pre-state",
         ast.table
     ))
+}
+
+fn validate_guarded_instant_add_positions(
+    target: &SemanticSchemaSnapshot,
+    ast: &ParsedAlterTableAst,
+) -> Result<(), String> {
+    let table_name = &ast.table;
+    let mut table = find_table(target, table_name)
+        .ok_or_else(|| format!("ALTER TABLE target `{table_name}` is missing"))?
+        .clone();
+    // Undo later additions before checking where each earlier clause inserted its column.
+    let guarded_columns = ast.clauses.iter().rev().filter_map(|clause| match clause {
+        ParsedAlterClause::AddColumn(column) if column.if_not_exists => Some(column),
+        _ => None,
+    });
+    for column in guarded_columns {
+        let name = &column.name;
+        let actual = table
+            .columns
+            .iter()
+            .position(|item| item.name == *name)
+            .ok_or_else(|| {
+                format!("guarded INSTANT ADD COLUMN target `{table_name}`.`{name}` is missing")
+            })?;
+        table.columns.remove(actual);
+        let expected = add_column_insertion_index(&table, table_name, column, None)?;
+        if actual != expected {
+            return Err(format!(
+                "guarded INSTANT ADD COLUMN target `{table_name}`.`{name}` position mismatch: expected {}, found {}",
+                expected + 1,
+                actual + 1
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn is_guarded_addition(clause: &ParsedAlterClause) -> bool {
