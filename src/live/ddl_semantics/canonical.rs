@@ -1028,19 +1028,12 @@ fn validate_guarded_instant_add_positions(
     let mut table = find_table(target, table_name)
         .ok_or_else(|| format!("ALTER TABLE target `{table_name}` is missing"))?
         .clone();
-    // Only the first clause per name adds the column; a repeated guard is skipped by the source.
-    let mut seen = std::collections::HashSet::new();
-    let guarded_columns: Vec<_> = ast
-        .clauses
-        .iter()
-        .filter_map(|clause| match clause {
-            ParsedAlterClause::AddColumn(column) if column.if_not_exists => Some(column),
-            _ => None,
-        })
-        .filter(|column| seen.insert(column.name.clone()))
-        .collect();
     // Undo later additions before checking where each earlier clause inserted its column.
-    for column in guarded_columns.into_iter().rev() {
+    let guarded_columns = ast.clauses.iter().rev().filter_map(|clause| match clause {
+        ParsedAlterClause::AddColumn(column) if column.if_not_exists => Some(column),
+        _ => None,
+    });
+    for column in guarded_columns {
         let name = &column.name;
         let actual = table
             .columns

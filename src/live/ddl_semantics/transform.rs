@@ -100,13 +100,15 @@ fn supports_existing_production_alter(ast: &ParsedAlterTableAst) -> bool {
 }
 
 fn supports_instant_add_columns(ast: &ParsedAlterTableAst) -> bool {
+    // A repeated column name is blocked: MySQL rejects the duplicate and MariaDB skips a repeated guard.
+    let mut names = std::collections::HashSet::new();
     ast.algorithm == Some(ParsedAlterAlgorithm::Instant)
         && ast.lock.is_none()
         && !ast.clauses.is_empty()
-        && ast
-            .clauses
-            .iter()
-            .all(|clause| matches!(clause, ParsedAlterClause::AddColumn(_)))
+        && ast.clauses.iter().all(|clause| match clause {
+            ParsedAlterClause::AddColumn(column) => names.insert(column.name.to_ascii_lowercase()),
+            _ => false,
+        })
 }
 
 pub fn transform_production_alter_table(source_sql: &str) -> Result<DdlTransformation, String> {

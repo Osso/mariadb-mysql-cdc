@@ -154,18 +154,6 @@ fn guarded_instant_add_resolves_repeated_after_anchors_in_clause_order() {
 }
 
 #[test]
-fn guarded_instant_add_repeating_the_same_column_is_a_noop() {
-    let sql = "ALTER TABLE releases ADD COLUMN IF NOT EXISTS first_at DATETIME AFTER handle, \
-               ADD COLUMN IF NOT EXISTS first_at DATETIME AFTER handle, ALGORITHM=INSTANT";
-    let target = expected_with_columns(
-        &target_snapshot("releases"),
-        &[("first_at", "datetime", "datetime", true, None)],
-    );
-    let transformation = transform_production_alter_table_with_target(sql, &target).unwrap();
-    assert_eq!(transformation.target_sql, None);
-}
-
-#[test]
 fn instant_add_rejects_unsupported_options_clauses_and_comments() {
     for sql in [
         "ALTER TABLE releases ADD COLUMN indexed_at DATETIME NULL DEFAULT NULL, ALGORITHM=INSTANT, LOCK=NONE",
@@ -183,6 +171,8 @@ fn instant_add_rejects_unsupported_options_clauses_and_comments() {
         "ALTER TABLE releases ADD COLUMN indexed_at DATETIME /*M!100000 NOT */ NULL DEFAULT NULL, ALGORITHM=INSTANT",
         "ALTER TABLE releases ADD COLUMN indexed_at DATETIME /*+ hint */ NULL DEFAULT NULL, ALGORITHM=INSTANT",
         "ALTER TABLE releases ADD COLUMN indexed_at DATETIME /* inert */ NULL DEFAULT NULL, ALGORITHM=INPLACE, LOCK=NONE",
+        "ALTER TABLE releases ADD COLUMN IF NOT EXISTS indexed_at DATETIME AFTER handle, ADD COLUMN IF NOT EXISTS indexed_at DATETIME AFTER handle, ALGORITHM=INSTANT",
+        "ALTER TABLE releases ADD COLUMN IF NOT EXISTS indexed_at DATETIME AFTER handle, ADD COLUMN IF NOT EXISTS Indexed_At DATETIME AFTER handle, ADD COLUMN extra_at DATETIME, ALGORITHM=INSTANT",
     ] {
         assert!(
             !supports_production_alter_table(sql),
