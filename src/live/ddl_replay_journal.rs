@@ -22,6 +22,7 @@ pub(super) use schema::{
     validate_ddl_replay_journal_status_checks, validate_journal_runtime_contract,
     validate_journal_trigger_inventory,
 };
+pub use source_only_drop::SourceOnlyCreateProof;
 pub use store::{DdlReplayJournal, MySqlDdlReplayJournal, replay_action};
 #[cfg(test)]
 pub(super) use store::{

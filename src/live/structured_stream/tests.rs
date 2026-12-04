@@ -492,7 +492,7 @@ impl DdlReplayJournal for RecordingDdlReplayJournal {
         &self,
         _drop: &DdlEvent,
         _table: &str,
-    ) -> Result<Option<BinlogCoordinate>, String> {
+    ) -> Result<Option<super::super::ddl_replay_journal::SourceOnlyCreateProof>, String> {
         Ok(None)
     }
 

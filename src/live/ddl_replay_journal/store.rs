@@ -3,13 +3,12 @@ use super::schema::{
     query_journal_constraints, query_journal_keys, query_journal_status_checks,
     query_journal_trigger_inventory, validate_journal_runtime_contract,
 };
-use super::source_only_drop::find_source_only_create;
+use super::source_only_drop::{SourceOnlyCreateProof, query_source_only_create};
 use super::{
     DdlEvent, DdlReplayStatus, DdlSemanticEvidence, JournalBarrier, SqlStatement,
     TargetMySqlConfig, mysql_error, target_opts, target_session_init_command,
 };
 use crate::mysql_support::{quote_identifier_path, quote_sql_literal};
-use crate::probe::BinlogCoordinate;
 use mysql::Conn;
 use mysql::prelude::Queryable;
 
@@ -27,7 +26,7 @@ pub trait DdlReplayJournal {
         &self,
         drop: &DdlEvent,
         table: &str,
-    ) -> Result<Option<BinlogCoordinate>, String>;
+    ) -> Result<Option<SourceOnlyCreateProof>, String>;
     fn record_translation_pending(&self, event: &DdlEvent) -> Result<(), String>;
     fn prepare(&self, event: &DdlEvent, evidence: &DdlSemanticEvidence) -> Result<(), String>;
     fn mark_applied(&self, event: &DdlEvent) -> Result<(), String>;
@@ -215,8 +214,8 @@ impl DdlReplayJournal for MySqlDdlReplayJournal {
         &self,
         drop: &DdlEvent,
         table: &str,
-    ) -> Result<Option<BinlogCoordinate>, String> {
-        find_source_only_create(&mut self.connect()?, &self.table, drop, table)
+    ) -> Result<Option<SourceOnlyCreateProof>, String> {
+        query_source_only_create(&mut self.connect()?, &self.table, drop, table)
     }
 
     fn record_translation_pending(&self, event: &DdlEvent) -> Result<(), String> {
@@ -467,12 +466,16 @@ pub fn build_barrier_select_sql(
     )
 }
 
-fn active_barrier_predicate(recovery_table: &str, source_identity: &str) -> String {
+pub(super) fn journal_source_identity_pattern(source_identity: &str) -> String {
     let escaped_identity = source_identity
         .replace('=', "==")
         .replace('%', "=%")
         .replace('_', "=_");
-    let pattern = format!("{escaped_identity}#server-id==%");
+    format!("{escaped_identity}#server-id==%")
+}
+
+fn active_barrier_predicate(recovery_table: &str, source_identity: &str) -> String {
+    let pattern = journal_source_identity_pattern(source_identity);
     format!(
         "journal.source_identity LIKE {} ESCAPE '=' AND journal.status IN ('translation_pending','prepared','blocked') AND NOT EXISTS (SELECT 1 FROM {} recovery WHERE recovery.status IN ('committed','verified') AND recovery.old_barrier_source_identity = journal.source_identity AND recovery.old_barrier_file = journal.binlog_file AND recovery.old_barrier_start_position = journal.event_start_position AND recovery.old_barrier_end_position = journal.event_end_position AND recovery.old_barrier_raw_sql_sha256 = SHA2(journal.raw_sql, 256))",
         quote_sql_literal(&pattern),

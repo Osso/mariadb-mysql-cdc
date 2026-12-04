@@ -1,14 +1,23 @@
+use super::store::journal_source_identity_pattern;
 use super::{DdlEvent, mysql_error};
 use crate::live::ddl_semantics::{
     SOURCE_ONLY_CTAS_KIND, SOURCE_ONLY_CTAS_VERSION, canonical_absent_state, may_create_table_name,
 };
 use crate::mysql_support::quote_identifier_path;
-use crate::probe::BinlogCoordinate;
 use mysql::{Conn, prelude::Queryable};
+use serde::Serialize;
 use serde_json::Value;
+
+#[derive(Debug, PartialEq, Serialize)]
+pub struct SourceOnlyCreateProof {
+    source_identity: String,
+    binlog_file: String,
+    event_start_position: u64,
+}
 
 #[derive(mysql::prelude::FromRow)]
 struct HistoryRow {
+    source_identity: String,
     binlog_file: String,
     event_start_position: u64,
     schema_name: String,
@@ -20,25 +29,23 @@ struct HistoryRow {
     absent_no_op: bool,
 }
 
-pub(super) fn find_source_only_create(
+pub(super) fn query_source_only_create(
     connection: &mut Conn,
     journal_table: &str,
     drop: &DdlEvent,
     table: &str,
-) -> Result<Option<BinlogCoordinate>, String> {
-    let journal = quote_identifier_path(journal_table);
-    let sql = format!(
-        "SELECT binlog_file,event_start_position,schema_name,status,transformation_version,\
-         raw_sql,generated_sql,canonical_ast,\
-         (CAST(pre_state AS BINARY) = CAST(? AS BINARY) AND CAST(expected_post_state AS BINARY) = CAST(pre_state AS BINARY)) AS absent_no_op \
-         FROM {journal} WHERE source_identity = ? AND CAST(source_identity AS BINARY) = CAST(? AS BINARY) \
-         AND (binlog_file,event_start_position) <> (?,?) \
-         AND (LOCATE(LOWER(?), LOWER(raw_sql)) > 0 OR LOCATE(LOWER(?), LOWER(generated_sql)) > 0) \
-         ORDER BY binlog_file DESC,event_start_position DESC"
-    );
+) -> Result<Option<SourceOnlyCreateProof>, String> {
+    let suffix = format!("#server-id={}", drop.source_server_id);
+    let identity = drop
+        .source_identity
+        .strip_suffix(&suffix)
+        .ok_or("DROP journal identity is missing its server ID suffix")?;
+    let pattern = journal_source_identity_pattern(identity);
+    let sql = source_only_history_sql(journal_table);
     let params = (
         canonical_absent_state(),
-        &drop.source_identity,
+        &pattern,
+        &pattern,
         &drop.source_identity,
         &drop.binlog_file,
         drop.event_start_position,
@@ -54,20 +61,35 @@ pub(super) fn find_source_only_create(
     select_source_only_create(history, drop, table)
 }
 
+fn source_only_history_sql(journal_table: &str) -> String {
+    let journal = quote_identifier_path(journal_table);
+    format!(
+        "SELECT source_identity,binlog_file,event_start_position,schema_name,status,transformation_version,\
+         raw_sql,generated_sql,canonical_ast,\
+         (CAST(pre_state AS BINARY) = CAST(? AS BINARY) AND CAST(expected_post_state AS BINARY) = CAST(pre_state AS BINARY)) AS absent_no_op \
+         FROM {journal} WHERE source_identity LIKE ? ESCAPE '=' \
+         AND CAST(source_identity AS BINARY) LIKE CAST(? AS BINARY) ESCAPE '=' \
+         AND (source_identity,binlog_file,event_start_position) <> (?,?,?) \
+         AND (LOCATE(LOWER(?), LOWER(raw_sql)) > 0 OR LOCATE(LOWER(?), LOWER(generated_sql)) > 0) \
+         ORDER BY binlog_file DESC,event_start_position DESC"
+    )
+}
+
 fn select_source_only_create(
     history: impl Iterator<Item = Result<HistoryRow, String>>,
     drop: &DdlEvent,
     table: &str,
-) -> Result<Option<BinlogCoordinate>, String> {
+) -> Result<Option<SourceOnlyCreateProof>, String> {
     let drop_coordinate = (drop.binlog_file.as_str(), drop.event_start_position);
     for row in history {
         let row = row?;
         let coordinate = (row.binlog_file.as_str(), row.event_start_position);
         if row.schema_name == drop.schema_name && row.is_source_only_create(table) {
             if coordinate < drop_coordinate {
-                return Ok(Some(BinlogCoordinate {
-                    file: row.binlog_file,
-                    position: row.event_start_position,
+                return Ok(Some(SourceOnlyCreateProof {
+                    source_identity: row.source_identity,
+                    binlog_file: row.binlog_file,
+                    event_start_position: row.event_start_position,
                 }));
             }
             continue;
@@ -104,7 +126,7 @@ mod tests {
 
     fn drop_event() -> DdlEvent {
         DdlEvent {
-            source_identity: "fixture".into(),
+            source_identity: "fixture#server-id=1".into(),
             source_server_id: 1,
             binlog_file: "source-bin.000042".into(),
             event_start_position: 200,
@@ -116,6 +138,7 @@ mod tests {
 
     fn create() -> HistoryRow {
         HistoryRow {
+            source_identity: "fixture#server-id=2".into(),
             binlog_file: "source-bin.000041".into(),
             event_start_position: 1500,
             schema_name: "comics".into(),
@@ -129,7 +152,7 @@ mod tests {
         }
     }
 
-    fn select(rows: impl IntoIterator<Item = HistoryRow>) -> Option<BinlogCoordinate> {
+    fn select(rows: impl IntoIterator<Item = HistoryRow>) -> Option<SourceOnlyCreateProof> {
         select_source_only_create(rows.into_iter().map(Ok), &drop_event(), "backup").unwrap()
     }
 
@@ -137,9 +160,10 @@ mod tests {
     fn source_only_drop_requires_exact_checkpointed_create_evidence() {
         assert_eq!(
             select([create()]),
-            Some(BinlogCoordinate {
-                file: "source-bin.000041".into(),
-                position: 1500
+            Some(SourceOnlyCreateProof {
+                source_identity: "fixture#server-id=2".into(),
+                binlog_file: "source-bin.000041".into(),
+                event_start_position: 1500,
             })
         );
         assert_eq!(select([]), None);

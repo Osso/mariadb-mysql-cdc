@@ -453,9 +453,8 @@ fn capture_plain_drop_with_history(
     })?;
     let mut ast: serde_json::Value = serde_json::from_str(&evidence.canonical_ast)
         .map_err(|error| format!("DROP evidence JSON: {error}"))?;
-    ast["source_only_create"] = serde_json::json!({
-        "binlog_file": create.file, "event_start_position": create.position,
-    });
+    ast["source_only_create"] =
+        serde_json::to_value(create).map_err(|error| format!("DROP CREATE proof JSON: {error}"))?;
     evidence.canonical_ast =
         serde_json::to_string(&ast).map_err(|error| format!("DROP evidence JSON: {error}"))?;
     evidence.transformation_version = SOURCE_ONLY_CTAS_DROP_VERSION.into();
