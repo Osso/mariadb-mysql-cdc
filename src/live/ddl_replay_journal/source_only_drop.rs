@@ -95,7 +95,14 @@ fn select_source_only_create(
     let mut latest = None;
     for row in history {
         let row = row?;
-        let Some(coordinate) = row.coordinate_in(stream_identity, series) else {
+        if !row.is_in_stream(stream_identity) {
+            continue;
+        }
+        let Some(coordinate) = row.coordinate_in(series) else {
+            // A same-stream conflict that cannot be ordered against the DROP voids the proof.
+            if row.may_create_table(&drop.schema_name, table) {
+                return Ok(None);
+            }
             continue;
         };
         let proves_source_only =
@@ -123,11 +130,14 @@ fn split_binlog_file(file: &str) -> Option<(&str, u64)> {
 }
 
 impl HistoryRow {
-    fn coordinate_in(&self, stream_identity: &str, series: &str) -> Option<(u64, u64)> {
-        let (row_identity, _) = split_event_identity(&self.source_identity)?;
+    fn is_in_stream(&self, stream_identity: &str) -> bool {
+        split_event_identity(&self.source_identity)
+            .is_some_and(|(row_identity, _)| row_identity == stream_identity)
+    }
+
+    fn coordinate_in(&self, series: &str) -> Option<(u64, u64)> {
         let (row_series, sequence) = split_binlog_file(&self.binlog_file)?;
-        (row_identity == stream_identity && row_series == series)
-            .then_some((sequence, self.event_start_position))
+        (row_series == series).then_some((sequence, self.event_start_position))
     }
 
     fn may_create_table(&self, schema: &str, table: &str) -> bool {
@@ -329,7 +339,12 @@ mod tests {
             select_for_drop([source_only_create(), rename("mysqld-bin.1000000")], &drop),
             None
         );
-        let proof = select_for_drop([rename("other-bin.1000000"), source_only_create()], &drop);
+        assert_eq!(
+            select_for_drop([rename("other-bin.1000000"), source_only_create()], &drop),
+            None,
+            "an unorderable same-stream RENAME must void the proof"
+        );
+        let proof = select_for_drop([source_only_create()], &drop);
         assert_eq!(proof.unwrap().binlog_file, "mysqld-bin.100001");
     }
 
