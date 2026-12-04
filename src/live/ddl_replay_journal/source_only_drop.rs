@@ -98,15 +98,15 @@ fn select_source_only_create(
         if !row.is_in_stream(stream_identity) {
             continue;
         }
+        let proves_source_only =
+            row.schema_name == drop.schema_name && row.is_source_only_create(table);
         let Some(coordinate) = row.coordinate_in(series) else {
-            // A same-stream conflict that cannot be ordered against the DROP voids the proof.
-            if row.may_create_table(&drop.schema_name, table) {
+            // A same-stream target conflict that cannot be ordered against the DROP voids the proof.
+            if !proves_source_only && row.may_create_table(&drop.schema_name, table) {
                 return Ok(None);
             }
             continue;
         };
-        let proves_source_only =
-            row.schema_name == drop.schema_name && row.is_source_only_create(table);
         let relevant = if proves_source_only {
             coordinate < drop_coordinate
         } else {
@@ -344,7 +344,14 @@ mod tests {
             None,
             "an unorderable same-stream RENAME must void the proof"
         );
-        let proof = select_for_drop([source_only_create()], &drop);
+        let unorderable_source_only_create = HistoryRow {
+            binlog_file: "other-bin.1000000".into(),
+            ..source_only_create()
+        };
+        let proof = select_for_drop(
+            [unorderable_source_only_create, source_only_create()],
+            &drop,
+        );
         assert_eq!(proof.unwrap().binlog_file, "mysqld-bin.100001");
     }
 
