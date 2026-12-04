@@ -5,6 +5,7 @@ use crate::mysql_support::target_mysql_opts;
 use crate::target::SqlStatement;
 
 mod schema;
+mod source_only_drop;
 mod store;
 #[cfg(test)]
 mod tests;

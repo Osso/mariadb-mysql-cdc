@@ -1,11 +1,13 @@
 use super::account_ddl::{UNLOCK_APPROVAL_ENV, handle_account_ddl};
 use super::*;
 use crate::live::ddl_semantics::{
-    DDL_TRANSFORMATION_VERSION, DdlTransformation, supports_drop_columns_if_exists,
-    supports_drop_procedure, supports_drop_trigger_if_exists, supports_rename_columns_if_exists,
-    supports_source_only_release_move_procedure_create,
+    DDL_TRANSFORMATION_VERSION, DdlTransformation, plain_drop_table,
+    supports_drop_columns_if_exists, supports_drop_procedure, supports_drop_trigger_if_exists,
+    supports_rename_columns_if_exists, supports_source_only_release_move_procedure_create,
 };
 use crate::target::SqlStatement;
+
+const SOURCE_ONLY_CTAS_DROP_VERSION: &str = "source-only-ctas-drop-v1";
 
 pub(super) fn handle_ddl_event<E, R, C, J, S>(
     applier: &mut RowApplier<E>,
@@ -367,6 +369,9 @@ fn suppress_target_sql_for_converged_state(
     if evidence.pre_state == evidence.expected_post_state {
         transformation.target_sql = None;
     }
+    if evidence.transformation_version == SOURCE_ONLY_CTAS_DROP_VERSION {
+        transformation.version = SOURCE_ONLY_CTAS_DROP_VERSION;
+    }
     transformation
 }
 
@@ -405,12 +410,22 @@ where
         BinlogEvent::QueryEvent(query) => query.status_variables.as_slice(),
         _ => &[],
     };
-    match semantic_inventory.capture_evidence_with_query_context(
-        &ddl_event.raw_sql,
-        &ddl_event.binlog_file,
-        ddl_event.event_end_position,
-        status_variables,
-    ) {
+    let capture = match plain_drop_table(&ddl_event.raw_sql) {
+        Some(table) => capture_plain_drop_with_history(
+            semantic_inventory,
+            journal,
+            ddl_event,
+            status_variables,
+            &table,
+        ),
+        None => semantic_inventory.capture_evidence_with_query_context(
+            &ddl_event.raw_sql,
+            &ddl_event.binlog_file,
+            ddl_event.event_end_position,
+            status_variables,
+        ),
+    };
+    match capture {
         Ok(evidence) => Ok(evidence),
         Err(error) => {
             ensure_translation_pending(journal, ddl_event)?;
@@ -420,6 +435,31 @@ where
             )))
         }
     }
+}
+
+fn capture_plain_drop_with_history(
+    inventory: &impl DdlSemanticInventory,
+    journal: &impl DdlReplayJournal,
+    event: &DdlEvent,
+    status_variables: &[u8],
+    table: &str,
+) -> Result<DdlSemanticEvidence, String> {
+    let mut evidence = inventory.capture_plain_drop_evidence(&event.raw_sql, status_variables)?;
+    if evidence.pre_state != evidence.expected_post_state {
+        return Ok(evidence);
+    }
+    let create = journal.fetch_source_only_create(event, table)?.ok_or_else(|| {
+        format!("table operation source `{table}` is missing without checkpointed source-only CREATE proof")
+    })?;
+    let mut ast: serde_json::Value = serde_json::from_str(&evidence.canonical_ast)
+        .map_err(|error| format!("DROP evidence JSON: {error}"))?;
+    ast["source_only_create"] = serde_json::json!({
+        "binlog_file": create.file, "event_start_position": create.position,
+    });
+    evidence.canonical_ast =
+        serde_json::to_string(&ast).map_err(|error| format!("DROP evidence JSON: {error}"))?;
+    evidence.transformation_version = SOURCE_ONLY_CTAS_DROP_VERSION.into();
+    Ok(evidence)
 }
 
 pub(super) fn capture_replicated_ctas_ddl_evidence<S, J>(
@@ -814,7 +854,16 @@ where
     let observed = semantic_inventory
         .observe_target_state_with_evidence(&ddl_event.raw_sql, &evidence)
         .map_err(ApplyBinlogError::Statement)?;
-    match reconcile_prepared(&evidence, &observed) {
+    let proven_source_only_drop = evidence.transformation_version == SOURCE_ONLY_CTAS_DROP_VERSION
+        && evidence.generated_sql.is_none()
+        && evidence.pre_state == evidence.expected_post_state
+        && observed == evidence.expected_post_state;
+    let reconciliation = if proven_source_only_drop {
+        PreparedReconciliation::ProvenApplied
+    } else {
+        reconcile_prepared(&evidence, &observed)
+    };
+    match reconciliation {
         PreparedReconciliation::ProvenApplied => {
             println!(
                 "cdc_ddl_reconcile_prepared outcome=proven_applied file={} start_position={}",

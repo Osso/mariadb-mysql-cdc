@@ -3,11 +3,13 @@ use super::schema::{
     query_journal_constraints, query_journal_keys, query_journal_status_checks,
     query_journal_trigger_inventory, validate_journal_runtime_contract,
 };
+use super::source_only_drop::find_source_only_create;
 use super::{
     DdlEvent, DdlReplayStatus, DdlSemanticEvidence, JournalBarrier, SqlStatement,
     TargetMySqlConfig, mysql_error, target_opts, target_session_init_command,
 };
 use crate::mysql_support::{quote_identifier_path, quote_sql_literal};
+use crate::probe::BinlogCoordinate;
 use mysql::Conn;
 use mysql::prelude::Queryable;
 
@@ -21,6 +23,11 @@ pub trait DdlReplayJournal {
         fingerprint: &str,
     ) -> Result<DdlEvent, String>;
     fn read_evidence(&self, event: &DdlEvent) -> Result<Option<DdlSemanticEvidence>, String>;
+    fn fetch_source_only_create(
+        &self,
+        drop: &DdlEvent,
+        table: &str,
+    ) -> Result<Option<BinlogCoordinate>, String>;
     fn record_translation_pending(&self, event: &DdlEvent) -> Result<(), String>;
     fn prepare(&self, event: &DdlEvent, evidence: &DdlSemanticEvidence) -> Result<(), String>;
     fn mark_applied(&self, event: &DdlEvent) -> Result<(), String>;
@@ -202,6 +209,14 @@ impl DdlReplayJournal for MySqlDdlReplayJournal {
             pre_state: row.8,
             expected_post_state: row.9,
         }))
+    }
+
+    fn fetch_source_only_create(
+        &self,
+        drop: &DdlEvent,
+        table: &str,
+    ) -> Result<Option<BinlogCoordinate>, String> {
+        find_source_only_create(&mut self.connect()?, &self.table, drop, table)
     }
 
     fn record_translation_pending(&self, event: &DdlEvent) -> Result<(), String> {

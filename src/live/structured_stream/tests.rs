@@ -311,6 +311,14 @@ impl Default for RecordingSemanticInventory {
 }
 
 impl super::super::ddl_semantics::DdlSemanticInventory for RecordingSemanticInventory {
+    fn capture_plain_drop_evidence(
+        &self,
+        _sql: &str,
+        _status_variables: &[u8],
+    ) -> Result<DdlSemanticEvidence, String> {
+        Ok(self.evidence.clone())
+    }
+
     fn transform_sql(
         &self,
         sql: &str,
@@ -478,6 +486,14 @@ impl DdlReplayJournal for RecordingDdlReplayJournal {
         _event: &DdlEvent,
     ) -> Result<Option<super::super::ddl_semantics::DdlSemanticEvidence>, String> {
         Ok(self.evidence.borrow().clone())
+    }
+
+    fn fetch_source_only_create(
+        &self,
+        _drop: &DdlEvent,
+        _table: &str,
+    ) -> Result<Option<BinlogCoordinate>, String> {
+        Ok(None)
     }
 
     fn record_translation_pending(&self, _event: &DdlEvent) -> Result<(), String> {

@@ -588,47 +588,72 @@ fn wait_for_tcp(port: u16) {
     panic!("mapped local database port did not accept connections");
 }
 
-#[test]
-#[ignore = "starts locally available MariaDB 11.8.8 and MySQL 8.4.11 containers; images are never pulled"]
-fn zero_end_create_as_select_persists_exact_barrier_and_survives_restart() {
-    let temp = TempDir::new();
-    let ca_file = generate_tls_material(&temp.0);
-    let tls_mount = format!("--volume={}:/etc/cdc-tls:ro", temp.0.display());
-    let mounts = [tls_mount];
-    let suffix = format!("{}", std::process::id());
-    let source = Container::start(
-        SOURCE_IMAGE,
-        &format!("zero-ddl-source-{suffix}"),
-        &["--env=MYSQL_ROOT_PASSWORD=zero-ddl-native-root-only"],
-        &mounts,
-        &[
-            "--server-id=881188",
-            "--log-bin=source-bin",
-            "--binlog-format=ROW",
-            "--binlog-row-image=FULL",
-            "--binlog-legacy-event-pos=OFF",
-            "--gtid-domain-id=881188",
-            "--ssl-ca=/etc/cdc-tls/ca.pem",
-            "--ssl-cert=/etc/cdc-tls/server-cert.pem",
-            "--ssl-key=/etc/cdc-tls/server-key.pem",
-        ],
-    );
-    let target = Container::start(
-        TARGET_IMAGE,
-        &format!("zero-ddl-target-{suffix}"),
-        &["--env=MYSQL_ROOT_PASSWORD=zero-ddl-native-root-only"],
-        &mounts,
-        &[
-            "--ssl-ca=/etc/cdc-tls/ca.pem",
-            "--ssl-cert=/etc/cdc-tls/server-cert.pem",
-            "--ssl-key=/etc/cdc-tls/server-key.pem",
-        ],
-    );
-    let source_port = source.port();
-    let target_port = target.port();
-    wait_for_tcp(source_port);
-    wait_for_tcp(target_port);
+struct NativeDdlFixture {
+    _tls_dir: TempDir,
+    ca_file: PathBuf,
+    source: Container,
+    target: Container,
+    source_port: u16,
+    target_port: u16,
+    binlog_file: String,
+    initial_position: u64,
+}
 
+impl NativeDdlFixture {
+    fn start(scenario: &str, legacy_event_pos: &str) -> Self {
+        let temp = TempDir::new();
+        let ca_file = generate_tls_material(&temp.0);
+        let tls_mount = format!("--volume={}:/etc/cdc-tls:ro", temp.0.display());
+        let mounts = [tls_mount];
+        let suffix = format!("{scenario}-{}", std::process::id());
+        let source = Container::start(
+            SOURCE_IMAGE,
+            &format!("zero-ddl-source-{suffix}"),
+            &["--env=MYSQL_ROOT_PASSWORD=zero-ddl-native-root-only"],
+            &mounts,
+            &[
+                "--server-id=881188",
+                "--log-bin=source-bin",
+                "--binlog-format=ROW",
+                "--binlog-row-image=FULL",
+                legacy_event_pos,
+                "--gtid-domain-id=881188",
+                "--ssl-ca=/etc/cdc-tls/ca.pem",
+                "--ssl-cert=/etc/cdc-tls/server-cert.pem",
+                "--ssl-key=/etc/cdc-tls/server-key.pem",
+            ],
+        );
+        let target = Container::start(
+            TARGET_IMAGE,
+            &format!("zero-ddl-target-{suffix}"),
+            &["--env=MYSQL_ROOT_PASSWORD=zero-ddl-native-root-only"],
+            &mounts,
+            &[
+                "--ssl-ca=/etc/cdc-tls/ca.pem",
+                "--ssl-cert=/etc/cdc-tls/server-cert.pem",
+                "--ssl-key=/etc/cdc-tls/server-key.pem",
+            ],
+        );
+        let source_port = source.port();
+        let target_port = target.port();
+        wait_for_tcp(source_port);
+        wait_for_tcp(target_port);
+
+        let (binlog_file, initial_position) = provision_native_ddl_databases(&source, &target);
+        Self {
+            _tls_dir: temp,
+            ca_file,
+            source,
+            target,
+            source_port,
+            target_port,
+            binlog_file,
+            initial_position,
+        }
+    }
+}
+
+fn provision_native_ddl_databases(source: &Container, target: &Container) -> (String, u64) {
     source.sql(
         "root",
         ROOT_PASSWORD,
@@ -665,12 +690,150 @@ fn zero_end_create_as_select_persists_exact_barrier_and_survives_restart() {
     let initial = source.sql("root", ROOT_PASSWORD, "SHOW MASTER STATUS;");
     let initial_fields: Vec<&str> = initial.trim().split('\t').collect();
     assert!(initial_fields.len() >= 2, "SHOW MASTER STATUS: {initial}");
-    let binlog_file = initial_fields[0];
+    let binlog_file = initial_fields[0].to_owned();
     let initial_position: u64 = initial_fields[1].parse().expect("initial position");
     let checkpoint = format!(
         "INSERT INTO cdc.stream_checkpoint(checkpoint_name, checkpoint_json) VALUES ('{CHECKPOINT_NAME}', '{{\"source_file\":\"{binlog_file}\",\"source_position\":{initial_position},\"gtid\":null,\"event_timestamp\":0,\"last_event\":{{\"event_type\":\"bootstrap\",\"description\":\"native fixture\"}}}}');"
     );
     target.sql("root", ROOT_PASSWORD, &checkpoint);
+
+    (binlog_file, initial_position)
+}
+
+#[test]
+#[ignore = "starts locally available MariaDB 11.8.8 and MySQL 8.4.11 containers; images are never pulled"]
+fn source_only_ctas_drop_replays_fresh_and_from_pending() {
+    let fixture = NativeDdlFixture::start("ctas-drop", "--binlog-legacy-event-pos=ON");
+    let source = &fixture.source;
+    let target = &fixture.target;
+    source.sql(
+        "root",
+        ROOT_PASSWORD,
+        "USE zero_ddl_fixture; \
+         CREATE TABLE backup_fresh AS SELECT id FROM source_seed; \
+         CREATE TABLE backup_pending AS SELECT id FROM source_seed; \
+         DROP TABLE backup_fresh; \
+         INSERT INTO later_rows VALUES (101, 'after fresh drop');",
+    );
+    wait_for_drop_replay(&fixture, 101);
+    assert_checkpointed_source_only_drop(target, "backup_fresh");
+
+    source.sql("root", ROOT_PASSWORD, "FLUSH BINARY LOGS;");
+    let master = source.sql("root", ROOT_PASSWORD, "SHOW MASTER STATUS;");
+    let (next_file, _) = master.split_once('\t').expect("rotated binlog file");
+    source.sql(
+        "root",
+        ROOT_PASSWORD,
+        "USE zero_ddl_fixture; DROP TABLE backup_pending; \
+         INSERT INTO later_rows VALUES (102, 'after pending drop');",
+    );
+    insert_native_pending_drop(&fixture, next_file);
+    assert_eq!(
+        native_drop_status(target, "backup_pending"),
+        "translation_pending\t1\t1"
+    );
+    wait_for_drop_replay(&fixture, 102);
+    assert_checkpointed_source_only_drop(target, "backup_pending");
+    assert_eq!(
+        target
+            .sql(
+                "root",
+                ROOT_PASSWORD,
+                "SELECT id,value_text FROM zero_ddl_fixture.later_rows ORDER BY id;"
+            )
+            .trim(),
+        "101\tafter fresh drop\n102\tafter pending drop",
+    );
+}
+
+fn insert_native_pending_drop(fixture: &NativeDdlFixture, file: &str) {
+    let events = fixture.source.sql(
+        "root",
+        ROOT_PASSWORD,
+        &format!("SHOW BINLOG EVENTS IN '{file}';"),
+    );
+    let row = events
+        .lines()
+        .map(|row| row.split('\t').collect::<Vec<_>>())
+        .find(|row| {
+            row.get(2) == Some(&"Query")
+                && row.get(5).is_some_and(|sql| {
+                    sql.contains("DROP TABLE `backup_pending` /* generated by server */")
+                })
+        })
+        .unwrap_or_else(|| panic!("missing generated DROP in native binlog: {events}"));
+    let raw = row[5]
+        .split_once("; ")
+        .expect("schema prefix before DROP")
+        .1;
+    fixture.target.sql(
+        "root", ROOT_PASSWORD,
+        &format!("INSERT INTO cdc.ddl_replay_journal (source_identity,source_server_id,binlog_file,event_start_position,event_end_position,schema_name,raw_sql,transformation_version,canonical_ast,pre_state,expected_post_state,status) VALUES ('{SOURCE_IDENTITY}',{},'{file}',{},{},'zero_ddl_fixture','{raw}','translator-unavailable','','','','translation_pending');", row[3], row[1], row[4]),
+    );
+}
+
+fn wait_for_drop_replay(fixture: &NativeDdlFixture, id: u64) {
+    let mut child = run_stream(
+        fixture.source_port,
+        fixture.target_port,
+        &fixture.ca_file,
+        &fixture.binlog_file,
+        fixture.initial_position,
+        None,
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let query = format!("SELECT id FROM zero_ddl_fixture.later_rows WHERE id={id};");
+    while Instant::now() < deadline {
+        if !fixture
+            .target
+            .sql("root", ROOT_PASSWORD, &query)
+            .trim()
+            .is_empty()
+        {
+            stop_running_stream(child, Duration::from_millis(100), "after source-only DROP");
+            return;
+        }
+        if child.try_wait().expect("poll CDC process").is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    let output = stop_running_stream(child, Duration::ZERO, "source-only DROP did not replay");
+    panic!(
+        "missing later row {id}; stdout: {}; stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn native_drop_status(target: &Container, table: &str) -> String {
+    target.sql("root", ROOT_PASSWORD, &format!("SELECT status,generated_sql IS NULL,BINARY pre_state = BINARY expected_post_state FROM cdc.ddl_replay_journal WHERE raw_sql='DROP TABLE `{table}` /* generated by server */';")).trim().to_owned()
+}
+
+fn assert_checkpointed_source_only_drop(target: &Container, table: &str) {
+    assert_eq!(native_drop_status(target, table), "checkpointed\t1\t1");
+    let proof = target.sql("root", ROOT_PASSWORD, &format!("SELECT COUNT(*) FROM cdc.ddl_replay_journal WHERE status='checkpointed' AND generated_sql IS NULL AND transformation_version='replicated-ctas-source-only-v1' AND JSON_UNQUOTE(JSON_EXTRACT(canonical_ast,'$.primary_object'))='{table}'; SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='zero_ddl_fixture' AND table_name='{table}';"));
+    assert_eq!(
+        proof.trim(),
+        "1\n0",
+        "source-only CREATE proof and target absence"
+    );
+}
+
+#[test]
+#[ignore = "starts locally available MariaDB 11.8.8 and MySQL 8.4.11 containers; images are never pulled"]
+fn zero_end_create_as_select_persists_exact_barrier_and_survives_restart() {
+    let NativeDdlFixture {
+        _tls_dir,
+        ca_file,
+        source,
+        target,
+        source_port,
+        target_port,
+        binlog_file,
+        initial_position,
+    } = NativeDdlFixture::start("zero", "--binlog-legacy-event-pos=OFF");
+    let binlog_file = binlog_file.as_str();
 
     source.sql(
         "root",

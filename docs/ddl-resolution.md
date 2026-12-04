@@ -196,6 +196,14 @@ initializes `SET SESSION information_schema_stats_expiry=0`: cached
 `AUTO_INCREMENT` metadata can survive `TRUNCATE` and a stream restart, while
 uncached engine metadata is required for restart reconciliation.
 
+A plain unqualified single-table DROP can also resolve as a no-op when the
+fenced target inventory proves absence and the journal proves an earlier
+checkpointed source-only keyless CTAS CREATE for the exact name, with no later
+possible target creation or rename to that name. The DROP records the CREATE
+coordinate and no target SQL. Restart promotes an existing `translation_pending`
+DROP automatically when this proof succeeds; do not edit the journal or
+checkpoint. See the [DROP contract](specs/ddl-transformation.md#drop-of-a-source-only-ctas-table).
+
 ### Historical `CREATE TABLE` charset context
 
 The basic-matrix type/definition coverage is specified once in the

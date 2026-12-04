@@ -15,8 +15,6 @@ mod tests;
 mod tokenizer;
 mod transform;
 
-#[cfg(test)]
-pub(super) use canonical::canonical_absent_state;
 pub use canonical::{
     build_assistant_reply_reports_create_evidence, build_semantic_evidence,
     observe_operation_state, supports_automatic_semantic_recovery,
@@ -47,6 +45,68 @@ pub use transform::{
     transform_rename_columns_if_exists, transform_source_only_release_move_procedure_create,
 };
 
+pub(super) use canonical::canonical_absent_state;
+
+pub(super) const SOURCE_ONLY_CTAS_VERSION: &str = "replicated-ctas-source-only-v1";
+pub(super) const SOURCE_ONLY_CTAS_KIND: &str = "replicated_ctas_source_only";
+
+pub(super) fn plain_drop_table(sql: &str) -> Option<String> {
+    let operation = parse_ddl_operation(sql).ok()?;
+    match operation.table_operation_ast? {
+        table_operations::TableOperation::Drop { if_exists: false } => {
+            Some(operation.primary_object)
+        }
+        _ => None,
+    }
+}
+
+// The journal has already filtered for SQL that mentions the name.
+pub(super) fn may_create_table_name(sql: &str, table: &str, same_schema: bool) -> bool {
+    use table_operations::TableOperation;
+
+    let Ok(sql) = tokenizer::strip_leading_ordinary_ddl_comments(sql) else {
+        return true;
+    };
+    if ["/*!", "/*M!", "/*m!"]
+        .iter()
+        .any(|marker| sql.contains(marker))
+    {
+        return true;
+    }
+    let Ok(tokens) = tokenizer::tokenize_ddl(sql) else {
+        return true;
+    };
+    if tokens.iter().rev().skip(1).any(|token| token == ";") {
+        return true;
+    }
+    let command = tokens.first().map(|token| token.to_ascii_uppercase());
+    let operation = parse_ddl_operation(sql);
+    match (command.as_deref(), operation) {
+        (Some("CREATE"), Ok(operation)) => {
+            matches!(
+                operation.object_kind,
+                DdlObjectKind::Table | DdlObjectKind::View
+            ) && same_schema
+                && operation.primary_object.eq_ignore_ascii_case(table)
+        }
+        (Some("RENAME"), Ok(operation)) => match operation.table_operation_ast {
+            Some(TableOperation::Rename { pairs }) => {
+                same_schema
+                    && pairs
+                        .iter()
+                        .any(|(_, destination)| destination.eq_ignore_ascii_case(table))
+            }
+            _ => true,
+        },
+        (Some("ALTER"), Ok(operation)) if operation.alter_table_ast.is_some() => false,
+        (Some("ALTER"), _) => tokens
+            .iter()
+            .any(|token| token.eq_ignore_ascii_case("RENAME")),
+        (Some("DROP" | "TRUNCATE" | "GRANT" | "REVOKE"), _) => false,
+        _ => true,
+    }
+}
+
 pub trait DdlSemanticInventory {
     fn transform_sql(&self, sql: &str) -> Result<DdlTransformation, String>;
     fn transform_sql_with_query_context(
@@ -72,6 +132,12 @@ pub trait DdlSemanticInventory {
     ) -> Result<DdlSemanticEvidence, String> {
         self.capture_evidence(sql, source_file, event_end_position)
     }
+    fn capture_plain_drop_evidence(
+        &self,
+        sql: &str,
+        status_variables: &[u8],
+    ) -> Result<DdlSemanticEvidence, String>;
+
     fn capture_replicated_ctas_evidence(
         &self,
         sql: &str,
@@ -488,6 +554,22 @@ impl DdlSemanticInventory for LiveDdlSemanticInventory {
         let operation = parse_semantic_operation_with_mode(sql, mode)?;
         let mut evidence =
             self.capture_query_evidence(sql, source_file, event_end_position, &operation, context)?;
+        record_source_sql_mode(&mut evidence, mode)?;
+        Ok(evidence)
+    }
+
+    fn capture_plain_drop_evidence(
+        &self,
+        sql: &str,
+        status_variables: &[u8],
+    ) -> Result<DdlSemanticEvidence, String> {
+        let mode = SourceSqlMode(decode_query_charset_context(status_variables)?.sql_mode);
+        plain_drop_table(sql).ok_or("not a modeled plain DROP TABLE")?;
+        let operation = parse_semantic_operation_with_mode(sql, mode)?;
+        let before = self.target_snapshot(&operation)?;
+        let after = self.target_snapshot(&operation)?;
+        validate_target_snapshot_consistency(&before, &after)?;
+        let mut evidence = canonical::build_plain_drop_evidence(&operation, &before)?;
         record_source_sql_mode(&mut evidence, mode)?;
         Ok(evidence)
     }

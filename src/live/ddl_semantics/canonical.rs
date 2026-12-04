@@ -191,6 +191,37 @@ pub fn build_semantic_evidence(
     })
 }
 
+pub(super) fn build_plain_drop_evidence(
+    operation: &DdlOperation,
+    target: &SemanticSchemaSnapshot,
+) -> Result<DdlSemanticEvidence, String> {
+    let name = &operation.primary_object;
+    if find_table(target, name).is_some() {
+        return build_semantic_evidence(operation, target, target);
+    }
+    if target
+        .inventory
+        .tables
+        .iter()
+        .any(|table| table.name.eq_ignore_ascii_case(name))
+        || target
+            .inventory
+            .views
+            .iter()
+            .any(|view| view.name.eq_ignore_ascii_case(name))
+    {
+        return Err(format!("target table name `{name}` is not proven absent"));
+    }
+    let state = canonical_pre_state(operation, target)?;
+    Ok(DdlSemanticEvidence {
+        transformation_version: String::new(),
+        generated_sql: None,
+        canonical_ast: canonical_ast(operation)?,
+        pre_state: state.clone(),
+        expected_post_state: state,
+    })
+}
+
 fn canonical_ast_with_target(
     operation: &DdlOperation,
     target: &SemanticSchemaSnapshot,

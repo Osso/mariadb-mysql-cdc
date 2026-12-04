@@ -459,12 +459,12 @@ where
     let status = status.unwrap_or(DdlReplayStatus::TranslationPending);
     let mut evidence =
         capture_replicated_ctas_ddl_evidence(semantic_inventory, journal, ddl_event, query_event)?;
-    evidence.transformation_version = "replicated-ctas-source-only-v1".into();
+    evidence.transformation_version = super::super::ddl_semantics::SOURCE_ONLY_CTAS_VERSION.into();
     evidence.generated_sql = None;
     evidence.expected_post_state = evidence.pre_state.clone();
     let mut ast: serde_json::Value = serde_json::from_str(&evidence.canonical_ast)
         .map_err(|error| ApplyBinlogError::Statement(format!("CTAS evidence JSON: {error}")))?;
-    ast["kind"] = serde_json::json!("replicated_ctas_source_only");
+    ast["kind"] = serde_json::json!(super::super::ddl_semantics::SOURCE_ONLY_CTAS_KIND);
     evidence.canonical_ast = serde_json::to_string(&ast)
         .map_err(|error| ApplyBinlogError::Statement(format!("CTAS evidence JSON: {error}")))?;
 
