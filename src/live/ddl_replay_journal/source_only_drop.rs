@@ -78,8 +78,7 @@ fn source_only_history_sql(journal_table: &str) -> String {
          FROM {journal} WHERE source_identity LIKE ? ESCAPE '=' \
          AND CAST(source_identity AS BINARY) LIKE CAST(? AS BINARY) ESCAPE '=' \
          AND (source_identity,binlog_file,event_start_position) <> (?,?,?) \
-         AND (LOCATE(LOWER(?), LOWER(raw_sql)) > 0 OR LOCATE(LOWER(?), LOWER(generated_sql)) > 0) \
-         ORDER BY binlog_file DESC,event_start_position DESC"
+         AND (LOCATE(LOWER(?), LOWER(raw_sql)) > 0 OR LOCATE(LOWER(?), LOWER(generated_sql)) > 0)"
     )
 }
 
@@ -89,34 +88,61 @@ fn select_source_only_create(
     stream_identity: &str,
     table: &str,
 ) -> Result<Option<SourceOnlyCreateProof>, String> {
-    let drop_coordinate = (drop.binlog_file.as_str(), drop.event_start_position);
+    let Some((series, drop_sequence)) = split_binlog_file(&drop.binlog_file) else {
+        return Ok(None);
+    };
+    let drop_coordinate = (drop_sequence, drop.event_start_position);
+    let mut latest = None;
     for row in history {
         let row = row?;
-        let row_identity = split_event_identity(&row.source_identity).map(|(identity, _)| identity);
-        if row_identity != Some(stream_identity) {
+        let Some(coordinate) = row.coordinate_in(stream_identity, series) else {
+            continue;
+        };
+        let proves_source_only =
+            row.schema_name == drop.schema_name && row.is_source_only_create(table);
+        let relevant = if proves_source_only {
+            coordinate < drop_coordinate
+        } else {
+            row.may_create_table(&drop.schema_name, table)
+        };
+        if !relevant {
             continue;
         }
-        let coordinate = (row.binlog_file.as_str(), row.event_start_position);
-        if row.schema_name == drop.schema_name && row.is_source_only_create(table) {
-            if coordinate < drop_coordinate {
-                return Ok(Some(SourceOnlyCreateProof {
-                    source_identity: row.source_identity,
-                    binlog_file: row.binlog_file,
-                    event_start_position: row.event_start_position,
-                }));
-            }
-            continue;
-        }
-        let sql = row.generated_sql.as_deref().unwrap_or(&row.raw_sql);
-        let same_schema = row.schema_name.eq_ignore_ascii_case(&drop.schema_name);
-        if may_create_table_name(sql, table, same_schema) {
-            return Ok(None);
+        // A conflicting CREATE or RENAME wins at equal coordinates.
+        let rank = (coordinate, !proves_source_only);
+        if latest.as_ref().is_none_or(|(previous, _)| rank > *previous) {
+            latest = Some((rank, proves_source_only.then(|| row.into_proof())));
         }
     }
-    Ok(None)
+    Ok(latest.and_then(|(_, proof)| proof))
+}
+
+fn split_binlog_file(file: &str) -> Option<(&str, u64)> {
+    let (series, sequence) = file.rsplit_once('.')?;
+    Some((series, sequence.parse().ok()?))
 }
 
 impl HistoryRow {
+    fn coordinate_in(&self, stream_identity: &str, series: &str) -> Option<(u64, u64)> {
+        let (row_identity, _) = split_event_identity(&self.source_identity)?;
+        let (row_series, sequence) = split_binlog_file(&self.binlog_file)?;
+        (row_identity == stream_identity && row_series == series)
+            .then_some((sequence, self.event_start_position))
+    }
+
+    fn may_create_table(&self, schema: &str, table: &str) -> bool {
+        let sql = self.generated_sql.as_deref().unwrap_or(&self.raw_sql);
+        may_create_table_name(sql, table, self.schema_name.eq_ignore_ascii_case(schema))
+    }
+
+    fn into_proof(self) -> SourceOnlyCreateProof {
+        SourceOnlyCreateProof {
+            source_identity: self.source_identity,
+            binlog_file: self.binlog_file,
+            event_start_position: self.event_start_position,
+        }
+    }
+
     fn is_source_only_create(&self, table: &str) -> bool {
         let checkpointed = self.status == "checkpointed";
         let source_only =
@@ -281,6 +307,30 @@ mod tests {
             ..create()
         };
         assert_eq!(select([later, create()]), None);
+    }
+
+    #[test]
+    fn source_only_drop_orders_history_by_numeric_binlog_sequence() {
+        let drop = DdlEvent {
+            binlog_file: "mysqld-bin.1000020".into(),
+            ..drop_event()
+        };
+        let source_only_create = || HistoryRow {
+            binlog_file: "mysqld-bin.100001".into(),
+            ..create()
+        };
+        let rename = |binlog_file: &str| HistoryRow {
+            binlog_file: binlog_file.into(),
+            raw_sql: "RENAME TABLE stage TO backup".into(),
+            transformation_version: "other".into(),
+            ..create()
+        };
+        assert_eq!(
+            select_for_drop([source_only_create(), rename("mysqld-bin.1000000")], &drop),
+            None
+        );
+        let proof = select_for_drop([rename("other-bin.1000000"), source_only_create()], &drop);
+        assert_eq!(proof.unwrap().binlog_file, "mysqld-bin.100001");
     }
 
     #[test]
