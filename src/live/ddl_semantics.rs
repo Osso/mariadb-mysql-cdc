@@ -370,17 +370,18 @@ fn translate_ddl_with_provenance(
 }
 
 fn unsupported_streamed_ddl(sql: &str) -> String {
-    if let Ok((tokens, quoted)) = tokenizer::tokenize_ddl_with_quoted_flags_mode(sql, false)
-        && let [command, kind, ..] = tokens.as_slice()
-        && !quoted[0]
-        && !quoted[1]
-        && command.eq_ignore_ascii_case("CREATE")
-        && kind.eq_ignore_ascii_case("TABLE")
-        && let Err(error) = transform::parse_fixture_create_table(sql)
-    {
-        return format!("unsupported CREATE TABLE: {error}");
+    unsupported_create_reason(sql, SourceSqlMode(None)).unwrap_or_else(|| {
+        "streamed DDL family is unsupported without an existing parsed model".to_string()
+    })
+}
+
+pub(super) fn unsupported_create_reason(sql: &str, mode: SourceSqlMode) -> Option<String> {
+    if !crate::statement::is_create_table_statement(sql) {
+        return None;
     }
-    "streamed DDL family is unsupported without an existing parsed model".to_string()
+    parse_fixture_create_table_with_mode(sql, mode)
+        .err()
+        .map(|error| format!("unsupported CREATE TABLE: {error}"))
 }
 
 fn translate_index_ddl(

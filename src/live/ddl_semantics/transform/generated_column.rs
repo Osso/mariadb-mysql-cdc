@@ -1,9 +1,9 @@
 // Bounded stored generated-column grammar for CREATE and ADD COLUMN clauses.
 //
 // Admitted source form (MariaDB `PERSISTENT` or `STORED`, optional `GENERATED ALWAYS`):
-//   AS (IF(<column> = <operand> [AND <column> = <operand>]*, <0..255>, NULL)) PERSISTENT
+//   TINYINT UNSIGNED AS (IF(<column> = <operand> [AND ...], <0..255>, NULL)) PERSISTENT
+//   INT UNSIGNED AS (IF(`<column>` = <integer>, `<column>`, NULL)) PERSISTENT
 //   VARCHAR(n) AS (COALESCE(<ordinary varchar column>, '')) PERSISTENT
-// IF operands are canonical unsigned integers or string literals limited to [A-Za-z0-9_].
 use super::super::model::{
     GeneratedIfResult, GeneratedOperand, ParsedStoredGeneration, ParsedStoredIfExpression,
 };
@@ -89,20 +89,9 @@ fn parse_if(
         index += 1;
     }
     require_keyword(tokens, quoted, index, ",")?;
-    let then_value = if quoted.get(index + 1) == Some(&true) {
-        if !first_reference_quoted
-            || !matches!(equalities.as_slice(), [(_, GeneratedOperand::Integer(_))])
-        {
-            return Err("generated IF column result requires one quoted integer column compared to an integer literal".into());
-        }
-        let column = require_identifier(tokens, index + 1, "generated IF result column")?;
-        GeneratedIfResult::Column(column)
-    } else {
-        let value = parse_integer(tokens, quoted, index + 1)?;
-        let value = u8::try_from(value)
-            .map_err(|_| format!("generated IF value {value} exceeds TINYINT UNSIGNED"))?;
-        GeneratedIfResult::TinyInt(value)
-    };
+    let column_result_allowed = first_reference_quoted
+        && matches!(equalities.as_slice(), [(_, GeneratedOperand::Integer(_))]);
+    let then_value = parse_if_result(tokens, quoted, index + 1, column_result_allowed)?;
     index += 2;
     for keyword in [",", "NULL", ")"] {
         require_keyword(tokens, quoted, index, keyword)?;
@@ -115,6 +104,25 @@ fn parse_if(
         }),
         index,
     ))
+}
+
+fn parse_if_result(
+    tokens: &[String],
+    quoted: &[bool],
+    index: usize,
+    column_result_allowed: bool,
+) -> Result<GeneratedIfResult, String> {
+    if quoted.get(index) == Some(&true) {
+        if !column_result_allowed {
+            return Err("generated IF column result requires one quoted integer column compared to an integer literal".into());
+        }
+        let column = require_identifier(tokens, index, "generated IF result column")?;
+        return Ok(GeneratedIfResult::Column(column));
+    }
+    let value = parse_integer(tokens, quoted, index)?;
+    let value = u8::try_from(value)
+        .map_err(|_| format!("generated IF value {value} exceeds TINYINT UNSIGNED"))?;
+    Ok(GeneratedIfResult::TinyInt(value))
 }
 
 fn parse_operand(

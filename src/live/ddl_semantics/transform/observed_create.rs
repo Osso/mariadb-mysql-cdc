@@ -957,6 +957,11 @@ mod tests {
                 "must have type int unsigned",
             ),
             ("`is_active` =", "`reason` =", "incompatible reference"),
+            (
+                "`is_active` = 1",
+                "`is_active` = 1 AND `theme_id` = 7",
+                "requires one quoted integer column",
+            ),
             ("PERSISTENT", "VIRTUAL", "must be PERSISTENT or STORED"),
             (", NULL)) PERSISTENT", ", 0)) PERSISTENT", "expected NULL"),
         ] {

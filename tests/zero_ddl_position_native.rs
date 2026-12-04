@@ -711,9 +711,11 @@ fn stored_if_column_create_and_row_events_replay() {
     source.sql(
         "root",
         ROOT_PASSWORD,
-        &format!("USE zero_ddl_fixture;\n{ddl};"),
+        &format!("USE zero_ddl_fixture;\n{};\n", ddl.trim_end()),
     );
-    let mut stream = run_stream(
+    // The next GTID lets the stream distinguish standalone CREATE from grouped CTAS.
+    source.sql("root", ROOT_PASSWORD, "INSERT INTO zero_ddl_fixture.pass_it_on_posts (theme_id,user_id,reason) VALUES (7,4000000001,'first');");
+    let stream = run_stream(
         fixture.source_port,
         fixture.target_port,
         &fixture.ca_file,
@@ -721,17 +723,16 @@ fn stored_if_column_create_and_row_events_replay() {
         fixture.initial_position,
         None,
     );
-    let journal = "SELECT status, LOCATE('-- One live post per reader per week', raw_sql) > 0 \
-                   FROM cdc.ddl_replay_journal WHERE raw_sql LIKE 'CREATE TABLE IF NOT EXISTS `pass_it_on_posts`%';";
-    wait_for_target_result(&mut stream, target, journal, "checkpointed\t1");
+    let journal = "SELECT status, LOCATE('-- One live post per reader per week', raw_sql) > 0, \
+                   LOCATE('pass_it_on_posts', raw_sql) > 0 FROM cdc.ddl_replay_journal;";
+    let stream = wait_for_target_result(stream, target, journal, "checkpointed\t1\t1");
 
     let row = "SELECT is_active, live_user_id, reason, update_time FROM zero_ddl_fixture.pass_it_on_posts WHERE id=1;";
-    source.sql("root", ROOT_PASSWORD, "INSERT INTO zero_ddl_fixture.pass_it_on_posts (theme_id,user_id,reason) VALUES (7,4000000001,'first');");
     assert_eq!(
         source.sql("root", ROOT_PASSWORD, row).trim(),
         "1\t4000000001\tfirst\tNULL"
     );
-    wait_for_target_result(&mut stream, target, row, "1\t4000000001\tfirst\tNULL");
+    let stream = wait_for_target_result(stream, target, row, "1\t4000000001\tfirst\tNULL");
 
     source.sql(
         "root",
@@ -742,12 +743,8 @@ fn stored_if_column_create_and_row_events_replay() {
         source.sql("root", ROOT_PASSWORD, row).trim(),
         "0\tNULL\tremoved\t2026-01-01 01:02:03"
     );
-    wait_for_target_result(
-        &mut stream,
-        target,
-        row,
-        "0\tNULL\tremoved\t2026-01-01 01:02:03",
-    );
+    let stream =
+        wait_for_target_result(stream, target, row, "0\tNULL\tremoved\t2026-01-01 01:02:03");
     stop_running_stream(
         stream,
         Duration::ZERO,
@@ -755,23 +752,28 @@ fn stored_if_column_create_and_row_events_replay() {
     );
 }
 
-fn wait_for_target_result(child: &mut Child, target: &Container, query: &str, expected: &str) {
+fn wait_for_target_result(
+    mut child: Child,
+    target: &Container,
+    query: &str,
+    expected: &str,
+) -> Child {
     let deadline = Instant::now() + Duration::from_secs(25);
     loop {
         let actual = target.sql("root", ROOT_PASSWORD, query);
         if actual.trim() == expected {
-            return;
+            return child;
         }
         if child.try_wait().expect("poll CDC process").is_some() || Instant::now() >= deadline {
             let _ = child.kill();
-            let mut stderr = String::new();
-            std::io::Read::read_to_string(
-                &mut child.stderr.take().expect("stream stderr"),
-                &mut stderr,
-            )
-            .expect("read stream stderr");
-            child.wait().expect("reap CDC process");
-            panic!("expected {expected:?} for {query}, got {actual:?}; stream stderr: {stderr}");
+            let output = child
+                .wait_with_output()
+                .expect("collect CDC process output");
+            panic!(
+                "expected {expected:?} for {query}, got {actual:?}; stdout: {}; stderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
         thread::sleep(Duration::from_millis(100));
     }

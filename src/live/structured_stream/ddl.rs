@@ -4,7 +4,9 @@ use crate::live::ddl_semantics::{
     DDL_TRANSFORMATION_VERSION, DdlTransformation, plain_drop_table,
     supports_drop_columns_if_exists, supports_drop_procedure, supports_drop_trigger_if_exists,
     supports_rename_columns_if_exists, supports_source_only_release_move_procedure_create,
+    unsupported_create_reason,
 };
+use crate::live::query_charset_context::{SourceSqlMode, decode_query_charset_context};
 use crate::target::SqlStatement;
 
 const SOURCE_ONLY_CTAS_DROP_VERSION: &str = "source-only-ctas-drop-v1";
@@ -41,7 +43,7 @@ where
             ))
         })?;
         let pending = ddl_event_with_end(source_identity, context.current_file, header, query, end);
-        return park_untranslated_ddl(applier.executor(), journal, context, &pending);
+        return park_untranslated_ddl(applier.executor(), journal, context, &pending, None);
     }
     if let Some(outcome) = handle_account_ddl(
         applier.executor(),
@@ -95,7 +97,7 @@ where
     C: StreamCheckpointStore,
     J: DdlReplayJournal,
 {
-    let Some((_, ddl_event)) = manual_ddl_event(
+    let Some((query, ddl_event)) = manual_ddl_event(
         source_identity,
         context.current_file,
         header,
@@ -104,7 +106,12 @@ where
     ) else {
         return Ok(None);
     };
-    park_untranslated_ddl(executor, journal, context, &ddl_event)
+    let reason = decode_query_charset_context(&query.status_variables)
+        .ok()
+        .and_then(|query_context| {
+            unsupported_create_reason(&ddl_event.raw_sql, SourceSqlMode(query_context.sql_mode))
+        });
+    park_untranslated_ddl(executor, journal, context, &ddl_event, reason.as_deref())
 }
 
 fn park_untranslated_ddl<E, R, C>(
@@ -112,6 +119,7 @@ fn park_untranslated_ddl<E, R, C>(
     journal: &impl DdlReplayJournal,
     context: &mut StreamEventContext<'_, R, C>,
     event: &DdlEvent,
+    reason: Option<&str>,
 ) -> Result<Option<StructuredEventOutcome>, ApplyBinlogError>
 where
     E: TransactionalTargetExecutor,
@@ -119,8 +127,9 @@ where
 {
     flush_grouped_transaction(executor, context)?;
     ensure_translation_pending(journal, event)?;
+    let detail = reason.map_or_else(String::new, |reason| format!(": {reason}"));
     Err(ApplyBinlogError::DdlBlocked(format!(
-        "DDL translator unavailable at {}:{}; checkpoint remains blocked",
+        "DDL translator unavailable at {}:{}; checkpoint remains blocked{detail}",
         event.binlog_file, event.event_start_position
     )))
 }

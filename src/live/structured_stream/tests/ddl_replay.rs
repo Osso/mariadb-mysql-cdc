@@ -1180,7 +1180,7 @@ fn unsupported_ddl_keeps_replicator_alive_at_unchanged_checkpoint() {
                 sql_statement: "CREATE TABLE accounts (\
                     id BIGINT NOT NULL PRIMARY KEY, \
                     email VARCHAR(255) NOT NULL, \
-                    payload SET('a','b') NOT NULL, \
+                    payload INT UNSIGNED AS (RAND()) PERSISTENT, \
                     created_at DATETIME NOT NULL, \
                     KEY idx_accounts_payload (payload)\
                 ) ENGINE=InnoDB"
@@ -1207,6 +1207,11 @@ fn unsupported_ddl_keeps_replicator_alive_at_unchanged_checkpoint() {
                 &event,
             )
             .expect_err("unsupported CREATE TABLE must block durably");
+            assert!(matches!(
+                &error,
+                ApplyBinlogError::DdlBlocked(reason)
+                    if reason.contains("expected IF in generated column, found Some(\"RAND\")")
+            ));
 
             assert!(applier.executor().operations().is_empty());
             Err(error)
