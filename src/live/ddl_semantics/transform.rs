@@ -94,8 +94,7 @@ fn supports_existing_production_alter(ast: &ParsedAlterTableAst) -> bool {
             | ParsedAlterClause::ChangeColumn { .. }
             | ParsedAlterClause::AlterColumnDefault { .. }
             | ParsedAlterClause::RenameColumn { .. } => true,
-            ParsedAlterClause::DropColumn(column) => !column.if_exists,
-            ParsedAlterClause::DropIndex(_) => true,
+            ParsedAlterClause::DropColumn(_) | ParsedAlterClause::DropIndex(_) => true,
         })
 }
 
@@ -138,6 +137,9 @@ pub fn transform_production_alter_table_with_mode(
                 if_not_exists: true,
                 ..
             } | ParsedAlterClause::DropIndex(ParsedDropIndexAst {
+                if_exists: true,
+                ..
+            }) | ParsedAlterClause::DropColumn(ParsedDropColumnAst {
                 if_exists: true,
                 ..
             }) | ParsedAlterClause::AddKey {
@@ -232,6 +234,12 @@ fn render_alter_table_with_target(
         {
             continue;
         }
+        if let ParsedAlterClause::DropColumn(column) = clause
+            && column.if_exists
+            && !snapshot_has_column(&state, &ast.table, &column.name)
+        {
+            continue;
+        }
         let rendered = match clause {
             ParsedAlterClause::AlterColumnDefault { name, default } => {
                 render_target_column_default(&state, &ast.table, name, default.as_ref())?
@@ -265,6 +273,9 @@ fn render_alter_table_with_target(
                     if_not_exists: true,
                     ..
                 } | ParsedAlterClause::DropIndex(ParsedDropIndexAst {
+                    if_exists: true,
+                    ..
+                }) | ParsedAlterClause::DropColumn(ParsedDropColumnAst {
                     if_exists: true,
                     ..
                 })
