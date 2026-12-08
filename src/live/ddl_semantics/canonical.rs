@@ -941,6 +941,32 @@ fn translated_alter_table_post_state(
     canonical_alter_structure_state(&expected, ast)
 }
 
+/// Dropping and re-adding one column resets its values even when the final schema is unchanged.
+fn reject_guarded_drop_and_readd(ast: &ParsedAlterTableAst) -> Result<(), String> {
+    let readded = ast.clauses.iter().find_map(|clause| {
+        let ParsedAlterClause::DropColumn(dropped) = clause else {
+            return None;
+        };
+        if !dropped.if_exists {
+            return None;
+        }
+        ast.clauses.iter().find_map(|other| match other {
+            ParsedAlterClause::AddColumn(added)
+                if added.name.eq_ignore_ascii_case(&dropped.name) =>
+            {
+                Some(dropped.name.clone())
+            }
+            _ => None,
+        })
+    });
+    match readded {
+        Some(name) => Err(format!(
+            "guarded DROP COLUMN `{name}` re-adds the same column in one ALTER"
+        )),
+        None => Ok(()),
+    }
+}
+
 /// MySQL 8 has no `IF NOT EXISTS` for ADD COLUMN/INDEX, so guarded clauses execute unguarded
 /// only when every guarded object is absent, or prove a no-op when every one already exists
 /// with its exact definition. Partial presence fails closed.
@@ -948,6 +974,7 @@ pub(super) fn validate_guarded_clause_pre_state(
     target: &SemanticSchemaSnapshot,
     ast: &ParsedAlterTableAst,
 ) -> Result<(), String> {
+    reject_guarded_drop_and_readd(ast)?;
     let mut guarded = 0;
     let mut present = 0;
     for clause in &ast.clauses {
@@ -993,6 +1020,18 @@ pub(super) fn validate_guarded_clause_pre_state(
         })
     {
         return Err("guarded ALTER final additions exist but dropped index remains".into());
+    }
+    if guarded > 0
+        && present == guarded
+        && ast.clauses.iter().any(|clause| {
+            matches!(clause, ParsedAlterClause::DropColumn(column) if column.if_exists
+            && find_table(target, &ast.table).is_some_and(|table| table
+                .columns
+                .iter()
+                .any(|item| item.name.eq_ignore_ascii_case(&column.name))))
+        })
+    {
+        return Err("guarded ALTER final additions exist but dropped column remains".into());
     }
     if guarded > 0 && present == guarded {
         if ast.algorithm == Some(ParsedAlterAlgorithm::Instant) {

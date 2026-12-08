@@ -234,27 +234,35 @@ fn render_alter_table_with_target(
         {
             continue;
         }
-        if let ParsedAlterClause::DropColumn(column) = clause
-            && column.if_exists
-            && !snapshot_has_column(&state, &ast.table, &column.name)
-        {
-            continue;
-        }
-        let rendered = match clause {
-            ParsedAlterClause::AlterColumnDefault { name, default } => {
-                render_target_column_default(&state, &ast.table, name, default.as_ref())?
+        let guarded_drop_target = match clause {
+            ParsedAlterClause::DropColumn(column) if column.if_exists => {
+                match snapshot_column_name(&state, &ast.table, &column.name) {
+                    Some(name) => Some(name),
+                    None => continue,
+                }
             }
-            ParsedAlterClause::AddColumn(column) if column.generated.is_some() => {
-                let table = state
-                    .inventory
-                    .tables
-                    .iter()
-                    .find(|table| table.name == ast.table)
-                    .ok_or_else(|| format!("ALTER TABLE target `{}` is missing", ast.table))?;
-                let bound = super::canonical::bind_generated_add_column(table, &ast.table, column)?;
-                render_production_alter_clause(&ParsedAlterClause::AddColumn(bound))
+            _ => None,
+        };
+        let rendered = if let Some(name) = guarded_drop_target {
+            format!("DROP COLUMN {}", quote_identifier(&name))
+        } else {
+            match clause {
+                ParsedAlterClause::AlterColumnDefault { name, default } => {
+                    render_target_column_default(&state, &ast.table, name, default.as_ref())?
+                }
+                ParsedAlterClause::AddColumn(column) if column.generated.is_some() => {
+                    let table = state
+                        .inventory
+                        .tables
+                        .iter()
+                        .find(|table| table.name == ast.table)
+                        .ok_or_else(|| format!("ALTER TABLE target `{}` is missing", ast.table))?;
+                    let bound =
+                        super::canonical::bind_generated_add_column(table, &ast.table, column)?;
+                    render_production_alter_clause(&ParsedAlterClause::AddColumn(bound))
+                }
+                other => render_production_alter_clause(other),
             }
-            other => render_production_alter_clause(other),
         };
         super::canonical::apply_alter_clause(&mut state, &normalized, clause)?;
         clauses.push(rendered);
@@ -348,6 +356,22 @@ fn snapshot_has_column(
                 .iter()
                 .any(|column| column.name.eq_ignore_ascii_case(name))
         })
+}
+
+fn snapshot_column_name(
+    snapshot: &super::model::SemanticSchemaSnapshot,
+    table: &str,
+    name: &str,
+) -> Option<String> {
+    snapshot
+        .inventory
+        .tables
+        .iter()
+        .find(|item| item.name == table)?
+        .columns
+        .iter()
+        .find(|column| column.name.eq_ignore_ascii_case(name))
+        .map(|column| column.name.clone())
 }
 
 fn fold_column_default(

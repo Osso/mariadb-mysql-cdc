@@ -24,7 +24,53 @@ fn mixed_guarded_drop_and_add_transforms_against_target_state() {
     let operation = parse_ddl_operation(HOT_TAKES_SPAM_CHECK).unwrap();
     let evidence = build_semantic_evidence(&operation, &target, &target)
         .expect("mixed guarded ALTER must derive semantic evidence");
-    assert_ne!(evidence.pre_state, evidence.expected_post_state);
+    let expected = hot_takes_with(&["text_flag", "spam_check"]);
+    assert_eq!(
+        evidence.expected_post_state,
+        super::super::canonical::observe_operation_state(&expected, &operation)
+            .expect("expected post-drop, post-add state")
+    );
+}
+
+#[test]
+fn guarded_drop_with_remaining_column_and_present_add_blocks() {
+    let target = hot_takes_with(&["text_flag", "text_flag_placeholder_remove_me", "spam_check"]);
+
+    let error = transform_production_alter_table_with_target(HOT_TAKES_SPAM_CHECK, &target)
+        .expect_err("partial guarded state must block instead of emitting an unguarded ADD");
+
+    assert!(error.contains("dropped column remains"), "{error}");
+}
+
+#[test]
+fn guarded_drop_and_readd_of_same_column_blocks() {
+    let sql = "ALTER TABLE home_feed_hot_takes DROP COLUMN IF EXISTS text_flag, ADD COLUMN text_flag VARCHAR(16) NULL";
+    let target = hot_takes_with(&["text_flag"]);
+
+    let error = transform_production_alter_table_with_target(sql, &target)
+        .expect_err("drop and re-add resets values even when the schema is unchanged");
+
+    assert!(error.contains("re-adds the same column"), "{error}");
+    let operation = parse_ddl_operation(sql).unwrap();
+    let evidence_error = build_semantic_evidence(&operation, &target, &target).unwrap_err();
+    assert!(
+        evidence_error.contains("re-adds the same column"),
+        "{evidence_error}"
+    );
+}
+
+#[test]
+fn guarded_drop_renders_target_column_spelling() {
+    let sql = "ALTER TABLE home_feed_hot_takes DROP COLUMN IF EXISTS TEXT_FLAG";
+    let target = hot_takes_with(&["text_flag"]);
+
+    let transformation = transform_production_alter_table_with_target(sql, &target)
+        .expect("present guarded drop must transform");
+
+    assert_eq!(
+        transformation.target_sql.as_deref(),
+        Some("ALTER TABLE `home_feed_hot_takes` DROP COLUMN `text_flag`")
+    );
 }
 
 #[test]
