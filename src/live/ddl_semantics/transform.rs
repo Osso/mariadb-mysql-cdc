@@ -94,7 +94,21 @@ fn supports_existing_production_alter(ast: &ParsedAlterTableAst) -> bool {
             | ParsedAlterClause::ChangeColumn { .. }
             | ParsedAlterClause::AlterColumnDefault { .. }
             | ParsedAlterClause::RenameColumn { .. } => true,
-            ParsedAlterClause::DropColumn(_) | ParsedAlterClause::DropIndex(_) => true,
+            ParsedAlterClause::DropColumn(column) => {
+                !column.if_exists || is_guarded_column_drop_add(ast)
+            }
+            ParsedAlterClause::DropIndex(_) => true,
+        })
+}
+
+// Mixed with renames or unguarded clauses, a guarded DROP can hide value changes behind an equal schema.
+fn is_guarded_column_drop_add(ast: &ParsedAlterTableAst) -> bool {
+    ast.algorithm.is_none()
+        && ast.lock.is_none()
+        && ast.clauses.iter().all(|clause| match clause {
+            ParsedAlterClause::DropColumn(column) => column.if_exists,
+            ParsedAlterClause::AddColumn(column) => column.if_not_exists,
+            _ => false,
         })
 }
 

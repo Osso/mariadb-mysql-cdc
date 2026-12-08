@@ -44,7 +44,7 @@ fn guarded_drop_with_remaining_column_and_present_add_blocks() {
 
 #[test]
 fn guarded_drop_and_readd_of_same_column_blocks() {
-    let sql = "ALTER TABLE home_feed_hot_takes DROP COLUMN IF EXISTS text_flag, ADD COLUMN text_flag VARCHAR(16) NULL";
+    let sql = "ALTER TABLE home_feed_hot_takes DROP COLUMN IF EXISTS text_flag, ADD COLUMN IF NOT EXISTS text_flag VARCHAR(16) NULL";
     let target = hot_takes_with(&["text_flag"]);
 
     let error = transform_production_alter_table_with_target(sql, &target)
@@ -57,6 +57,17 @@ fn guarded_drop_and_readd_of_same_column_blocks() {
         evidence_error.contains("re-adds the same column"),
         "{evidence_error}"
     );
+}
+
+#[test]
+fn guarded_drop_mixed_with_rename_or_unguarded_clauses_is_unsupported() {
+    for sql in [
+        "ALTER TABLE t DROP COLUMN IF EXISTS c, CHANGE COLUMN b c VARCHAR(16) NULL, ADD COLUMN IF NOT EXISTS b VARCHAR(16) NULL",
+        "ALTER TABLE t RENAME COLUMN a TO b, DROP COLUMN IF EXISTS b, ADD COLUMN IF NOT EXISTS a VARCHAR(16) NULL",
+        "ALTER TABLE t DROP COLUMN IF EXISTS old, ADD COLUMN IF NOT EXISTS a VARCHAR(16) NULL, ADD COLUMN b VARCHAR(16) NULL",
+    ] {
+        assert!(!supports_production_alter_table(sql), "{sql}");
+    }
 }
 
 #[test]
