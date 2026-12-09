@@ -430,11 +430,11 @@ fn translate_alter_ddl(
     sql: &str,
     target_objects: &BTreeSet<String>,
 ) -> Option<Result<DdlTransformation, String>> {
-    if supports_production_alter_table(sql) {
-        return Some(transform_production_alter_table(sql));
-    }
     if supports_drop_columns_if_exists(sql) {
         return Some(transform_drop_columns_if_exists(sql, target_objects));
+    }
+    if supports_production_alter_table(sql) {
+        return Some(transform_production_alter_table(sql));
     }
     supports_rename_columns_if_exists(sql)
         .then(|| transform_rename_columns_if_exists(sql, target_objects))
@@ -706,6 +706,9 @@ impl LiveDdlSemanticInventory {
                             if_not_exists: true,
                             ..
                         } | model::ParsedAlterClause::DropIndex(model::ParsedDropIndexAst {
+                            if_exists: true,
+                            ..
+                        }) | model::ParsedAlterClause::DropColumn(model::ParsedDropColumnAst {
                             if_exists: true,
                             ..
                         }) | model::ParsedAlterClause::AddKey {

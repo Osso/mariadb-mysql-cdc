@@ -5,6 +5,7 @@ mod bigint_auto_increment;
 mod coalesce_generation;
 mod column_operations;
 mod copy_shared;
+mod guarded_drop_add;
 
 mod instant_add;
 mod json_add;
