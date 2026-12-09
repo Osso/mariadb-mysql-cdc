@@ -541,7 +541,9 @@ One `blocked` form recovers automatically. Its recorded `generated_sql` is a
 modeled CREATE TABLE that names a MariaDB-only UCA-1400 collation, which MySQL 8
 rejects (ERROR 1273), so that SQL cannot have created the table. The runtime
 rebuilds the corrected SQL and expected post-state from the raw statement and
-the recorded `source_schema_defaults` only, with no source read. When the target
+the recorded `source_schema_defaults` only, with no source read, and admits the
+row only when the recorded SQL differs from the corrected SQL in exactly its
+parsed UCA-1400 `COLLATE` clauses. When the target
 still equals the recorded pre-state (CREATE TABLE is atomic), it runs the
 corrected SQL and requires the corrected post-state. When the target already
 equals the corrected post-state (a restart after that CREATE), it runs nothing.
