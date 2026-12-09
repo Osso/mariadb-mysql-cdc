@@ -2990,3 +2990,27 @@ fn uca1400_table_comment_does_not_block_corrected_create_or_restart() {
     );
     assert_eq!(journal.evidence.borrow().as_ref(), Some(&corrected));
 }
+
+#[test]
+fn uca1400_text_in_comment_alone_does_not_rerun_blocked_create() {
+    let sql = KG_FACET_TERMS_CREATE.trim_end().replace(
+        "utf8mb4_uca1400_ai_ci",
+        "utf8mb4_uca1400_ai_ci COMMENT='COLLATE=utf8mb4_uca1400_ai_ci'",
+    );
+    let (_, corrected) = blocked_uca1400_create_from(&sql);
+    let operations = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    // Prepared with the corrected SQL, never executed, then marked blocked.
+    let journal = blocked_journal(&operations, &corrected);
+    let inventory = observing(&[&corrected.pre_state]);
+
+    let error = replay_blocked_create_sql(&sql, &journal, &inventory, &operations)
+        .expect_err("SQL MySQL accepts is not retried");
+
+    assert!(
+        matches!(error, ApplyBinlogError::DdlBlocked(_)),
+        "{error:?}"
+    );
+    assert!(operations.borrow().is_empty(), "{:?}", operations.borrow());
+    assert_eq!(journal.evidence.borrow().as_ref(), Some(&corrected));
+    assert_eq!(*journal.status.borrow(), Some(DdlReplayStatus::Blocked));
+}

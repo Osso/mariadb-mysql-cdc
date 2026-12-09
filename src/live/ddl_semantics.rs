@@ -722,20 +722,33 @@ pub fn corrected_uca1400_create_evidence(
         )
         .filter(|collation| collation.to_ascii_lowercase().contains("uca1400"))
         .collect::<Vec<_>>();
-    let recorded_names_rejected = rejected.iter().any(|collation| {
-        recorded_sql.contains(&format!("COLLATE={collation}"))
-            || recorded_sql.contains(&format!("COLLATE {collation}"))
-    });
     let all_mapped = rejected
         .iter()
         .all(|collation| !crate::sync_schema::canonical_collation(collation).contains("uca1400"));
-    if !recorded_names_rejected || !all_mapped {
+    if !all_mapped {
         return Ok(None);
     }
     let transformation = transform::transform_fixture_create_table_with_defaults(ast, &defaults)?;
     let Some(generated_sql) = transformation.target_sql else {
         return Ok(None);
     };
+    // The recorded SQL must differ from the corrected SQL in exactly its UCA collation clauses.
+    let remapped = rejected
+        .iter()
+        .fold(recorded_sql.to_string(), |sql, collation| {
+            let mapped = crate::sync_schema::canonical_collation(collation);
+            sql.replace(
+                &format!("COLLATE={collation}"),
+                &format!("COLLATE={mapped}"),
+            )
+            .replace(
+                &format!("COLLATE {collation}"),
+                &format!("COLLATE {mapped}"),
+            )
+        });
+    if remapped == recorded_sql || remapped != generated_sql {
+        return Ok(None);
+    }
     Ok(Some(DdlSemanticEvidence {
         transformation_version: transformation.version.to_string(),
         generated_sql: Some(generated_sql),
