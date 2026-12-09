@@ -4116,3 +4116,38 @@ PRIMARY KEY (`id`)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicod
     assert_eq!(column(&state, "value")["collation"], "utf8mb4_0900_as_cs");
     assert_eq!(state["definition"]["collation"], "utf8mb4_unicode_ci");
 }
+
+#[test]
+fn corrected_uca1400_evidence_rebuilds_database_default_create_from_recorded_defaults() {
+    let sql = "CREATE TABLE `terms` (`id` INT NOT NULL, \
+`value` VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_uca1400_as_cs NOT NULL, \
+PRIMARY KEY (`id`)) ENGINE=InnoDB";
+    let operation = parse_ddl_operation(sql).expect("CREATE operation");
+    let fresh = canonical::build_resolved_create_table_evidence(
+        &operation,
+        &absent_target(),
+        &crate::inventory::SchemaDefaults {
+            character_set: "utf8mb4".to_string(),
+            collation: "utf8mb4_0900_ai_ci".to_string(),
+        },
+    )
+    .expect("database-default CREATE evidence");
+    let mut recorded = fresh.clone();
+    recorded.generated_sql = fresh
+        .generated_sql
+        .as_ref()
+        .map(|sql| sql.replace("utf8mb4_0900_as_cs", "utf8mb4_uca1400_as_cs"));
+    recorded.expected_post_state = fresh
+        .expected_post_state
+        .replace("utf8mb4_0900_as_cs", "utf8mb4_uca1400_as_cs");
+
+    let corrected = corrected_uca1400_create_evidence(sql, &recorded, "globalcomix")
+        .expect("corrected evidence")
+        .expect("UCA-1400 SQL is corrected");
+
+    assert_eq!(corrected, fresh);
+    assert_eq!(
+        corrected_uca1400_create_evidence(sql, &fresh, "globalcomix").expect("no correction"),
+        None
+    );
+}

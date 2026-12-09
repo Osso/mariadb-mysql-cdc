@@ -2748,22 +2748,47 @@ fn mariadb_only_ddl_routes_to_translation_pending() {
 const KG_FACET_TERMS_CREATE: &str =
     include_str!("../../../../fixtures/ddl/create-kg-facet-terms.sql");
 
-/// A blocked kg_facet_terms CREATE whose recorded SQL named a MariaDB-only collation.
-fn blocked_uca1400_create(
-    inventory: &RecordingSemanticInventory,
-) -> super::super::super::ddl_semantics::DdlSemanticEvidence {
-    let fresh = inventory
-        .capture_evidence(KG_FACET_TERMS_CREATE, "mysqld-bin.003745", 420_076_496)
-        .expect("fresh CREATE evidence");
-    inventory.create_observed_state.replace(None);
-    let mut recorded = fresh.clone();
-    recorded.generated_sql = fresh
+/// The kg_facet_terms CREATE as journaled before the collation fix (recorded SQL named
+/// `utf8mb4_uca1400_ai_ci`), plus the corrected evidence the current translator rebuilds.
+fn blocked_uca1400_create() -> (
+    super::super::super::ddl_semantics::DdlSemanticEvidence,
+    super::super::super::ddl_semantics::DdlSemanticEvidence,
+) {
+    let corrected = RecordingSemanticInventory {
+        absent_target_create_evidence: true,
+        ..RecordingSemanticInventory::default()
+    }
+    .capture_evidence(KG_FACET_TERMS_CREATE, "mysqld-bin.003745", 420_076_496)
+    .expect("fresh CREATE evidence");
+    let mut recorded = corrected.clone();
+    recorded.generated_sql = corrected
         .generated_sql
+        .as_ref()
         .map(|sql| sql.replace("utf8mb4_0900_ai_ci", "utf8mb4_uca1400_ai_ci"));
-    recorded.expected_post_state = fresh
+    recorded.expected_post_state = corrected
         .expected_post_state
         .replace("utf8mb4_0900_ai_ci", "utf8mb4_uca1400_ai_ci");
-    recorded
+    (recorded, corrected)
+}
+
+fn blocked_journal(
+    operations: &std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>,
+    recorded: &super::super::super::ddl_semantics::DdlSemanticEvidence,
+) -> RecordingDdlReplayJournal {
+    let journal = RecordingDdlReplayJournal::with_operations(operations.clone());
+    *journal.status.borrow_mut() = Some(DdlReplayStatus::Blocked);
+    *journal.evidence.borrow_mut() = Some(recorded.clone());
+    journal
+}
+
+fn observing(states: &[&str]) -> RecordingSemanticInventory {
+    RecordingSemanticInventory {
+        observed_state: "unexpected extra observation".to_string(),
+        observed_sequence: std::cell::RefCell::new(
+            states.iter().map(|state| state.to_string()).collect(),
+        ),
+        ..RecordingSemanticInventory::default()
+    }
 }
 
 fn replay_blocked_create(
@@ -2811,31 +2836,12 @@ fn replay_blocked_create(
     )
 }
 
-/// An inventory whose target is absent until capture records the corrected CREATE's post-state.
-fn absent_kg_facet_terms_inventory() -> (
-    RecordingSemanticInventory,
-    super::super::super::ddl_semantics::DdlSemanticEvidence,
-) {
-    let probe = RecordingSemanticInventory {
-        absent_target_create_evidence: true,
-        ..RecordingSemanticInventory::default()
-    };
-    let recorded = blocked_uca1400_create(&probe);
-    let inventory = RecordingSemanticInventory {
-        absent_target_create_evidence: true,
-        observed_state: recorded.pre_state.clone(),
-        ..RecordingSemanticInventory::default()
-    };
-    (inventory, recorded)
-}
-
 #[test]
-fn blocked_create_with_absent_target_reexecutes_corrected_translation() {
+fn blocked_uca1400_create_with_absent_target_runs_corrected_create() {
     let operations = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-    let (inventory, recorded) = absent_kg_facet_terms_inventory();
-    let journal = RecordingDdlReplayJournal::with_operations(operations.clone());
-    *journal.status.borrow_mut() = Some(DdlReplayStatus::Blocked);
-    *journal.evidence.borrow_mut() = Some(recorded);
+    let (recorded, corrected) = blocked_uca1400_create();
+    let journal = blocked_journal(&operations, &recorded);
+    let inventory = observing(&[&recorded.pre_state, &corrected.expected_post_state]);
 
     replay_blocked_create(&journal, &inventory, &operations)
         .expect("corrected CREATE recovery")
@@ -2853,35 +2859,50 @@ fn blocked_create_with_absent_target_reexecutes_corrected_translation() {
             "COMMIT",
         ]
     );
-    let stored = journal.evidence.borrow().clone().unwrap();
+    assert_eq!(journal.evidence.borrow().as_ref(), Some(&corrected));
     assert!(
-        stored
+        corrected
             .generated_sql
             .as_deref()
-            .is_some_and(|sql| sql.ends_with("COLLATE=utf8mb4_0900_ai_ci")),
-        "{stored:?}"
+            .is_some_and(|sql| sql.ends_with("COLLATE=utf8mb4_0900_ai_ci"))
     );
-    assert!(!stored.expected_post_state.contains("uca1400"));
     assert_eq!(*journal.status.borrow(), Some(DdlReplayStatus::Applied));
 }
 
 #[test]
-fn blocked_create_with_unchanged_translation_stays_blocked_without_replay() {
+fn restart_after_corrected_create_records_it_without_second_create() {
     let operations = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-    let (inventory, mut recorded) = absent_kg_facet_terms_inventory();
-    let fresh = RecordingSemanticInventory {
-        absent_target_create_evidence: true,
-        ..RecordingSemanticInventory::default()
-    }
-    .capture_evidence(KG_FACET_TERMS_CREATE, "mysqld-bin.003745", 420_076_496)
-    .expect("fresh CREATE evidence");
-    recorded.generated_sql = fresh.generated_sql;
-    let journal = RecordingDdlReplayJournal::with_operations(operations.clone());
-    *journal.status.borrow_mut() = Some(DdlReplayStatus::Blocked);
-    *journal.evidence.borrow_mut() = Some(recorded.clone());
+    let (recorded, corrected) = blocked_uca1400_create();
+    let journal = blocked_journal(&operations, &recorded);
+    let inventory = observing(&[&corrected.expected_post_state]);
+
+    replay_blocked_create(&journal, &inventory, &operations)
+        .expect("restart recovery")
+        .expect("automatic DDL outcome");
+
+    assert_eq!(
+        operations.borrow().as_slice(),
+        &[
+            "RECOVER_BLOCKED",
+            "BEGIN",
+            "LOCK_CHECKPOINT",
+            "EXEC",
+            "CHECKPOINT",
+            "COMMIT",
+        ]
+    );
+    assert_eq!(journal.evidence.borrow().as_ref(), Some(&corrected));
+}
+
+#[test]
+fn blocked_uca1400_create_with_divergent_target_stays_blocked() {
+    let operations = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let (recorded, _) = blocked_uca1400_create();
+    let journal = blocked_journal(&operations, &recorded);
+    let inventory = observing(&[&recorded.expected_post_state]);
 
     let error = replay_blocked_create(&journal, &inventory, &operations)
-        .expect_err("same translation must not be retried");
+        .expect_err("a table matching neither state must not be replayed");
 
     assert!(
         matches!(error, ApplyBinlogError::DdlBlocked(_)),
@@ -2893,21 +2914,19 @@ fn blocked_create_with_unchanged_translation_stays_blocked_without_replay() {
 }
 
 #[test]
-fn blocked_create_with_changed_target_stays_blocked_without_replay() {
+fn blocked_create_without_uca1400_sql_is_not_rerun() {
     let operations = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-    let (mut inventory, recorded) = absent_kg_facet_terms_inventory();
-    inventory.observed_state = "partially created".to_string();
-    let journal = RecordingDdlReplayJournal::with_operations(operations.clone());
-    *journal.status.borrow_mut() = Some(DdlReplayStatus::Blocked);
-    *journal.evidence.borrow_mut() = Some(recorded.clone());
+    let (_, corrected) = blocked_uca1400_create();
+    let journal = blocked_journal(&operations, &corrected);
+    let inventory = observing(&[&corrected.pre_state]);
 
     let error = replay_blocked_create(&journal, &inventory, &operations)
-        .expect_err("divergent target must not be replayed");
+        .expect_err("SQL MySQL accepts is not retried");
 
     assert!(
         matches!(error, ApplyBinlogError::DdlBlocked(_)),
         "{error:?}"
     );
     assert!(operations.borrow().is_empty(), "{:?}", operations.borrow());
-    assert_eq!(journal.evidence.borrow().as_ref(), Some(&recorded));
+    assert_eq!(journal.evidence.borrow().as_ref(), Some(&corrected));
 }

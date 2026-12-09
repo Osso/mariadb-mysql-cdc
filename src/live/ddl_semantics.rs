@@ -171,6 +171,14 @@ pub trait DdlSemanticInventory {
     fn read_target_table_row_count(&self, _table: &str) -> Result<u64, String> {
         Err("target table row count is unavailable".into())
     }
+    /// See [`corrected_uca1400_create_evidence`].
+    fn corrected_blocked_create_evidence(
+        &self,
+        _sql: &str,
+        _recorded: &DdlSemanticEvidence,
+    ) -> Result<Option<DdlSemanticEvidence>, String> {
+        Ok(None)
+    }
     fn expected_target_state(&self, sql: &str) -> Result<String, String>;
     fn expected_target_state_with_evidence(
         &self,
@@ -650,6 +658,14 @@ impl DdlSemanticInventory for LiveDdlSemanticInventory {
         self.expected_create_state(&parse_semantic_operation(sql)?)
     }
 
+    fn corrected_blocked_create_evidence(
+        &self,
+        sql: &str,
+        recorded: &DdlSemanticEvidence,
+    ) -> Result<Option<DdlSemanticEvidence>, String> {
+        corrected_uca1400_create_evidence(sql, recorded, &self.target_schema)
+    }
+
     fn expected_target_state_with_evidence(
         &self,
         sql: &str,
@@ -675,6 +691,63 @@ impl DdlSemanticInventory for LiveDdlSemanticInventory {
         }
         self.expected_create_state(&operation)
     }
+}
+
+/// Evidence for a blocked CREATE TABLE whose recorded SQL names a MariaDB-only UCA-1400
+/// collation, which MySQL 8 rejects (ERROR 1273), so that SQL cannot have created the table.
+/// Rebuilt from the raw statement and the recorded defaults alone, so a restart after the
+/// corrected CREATE reproduces the same evidence without reading the source.
+pub fn corrected_uca1400_create_evidence(
+    sql: &str,
+    recorded: &DdlSemanticEvidence,
+    target_schema: &str,
+) -> Result<Option<DdlSemanticEvidence>, String> {
+    let Some(recorded_sql) = recorded.generated_sql.as_deref() else {
+        return Ok(None);
+    };
+    if !recorded_sql.contains("uca1400") {
+        return Ok(None);
+    }
+    let operation = parse_semantic_operation_with_mode(sql, source_mode_from_evidence(recorded)?)?;
+    let Some(ast) = operation.create_table_ast.as_ref() else {
+        return Ok(None);
+    };
+    let defaults = recorded_source_schema_defaults(recorded)?;
+    let transformation = transform::transform_fixture_create_table_with_defaults(ast, &defaults)?;
+    let Some(generated_sql) = transformation.target_sql else {
+        return Ok(None);
+    };
+    if generated_sql.contains("uca1400") {
+        return Ok(None);
+    }
+    Ok(Some(DdlSemanticEvidence {
+        transformation_version: transformation.version.to_string(),
+        generated_sql: Some(generated_sql),
+        expected_post_state: canonical::expected_create_table_post_state(
+            ast,
+            &defaults,
+            target_schema,
+        )?,
+        ..recorded.clone()
+    }))
+}
+
+fn recorded_source_schema_defaults(
+    evidence: &DdlSemanticEvidence,
+) -> Result<crate::inventory::SchemaDefaults, String> {
+    let ast: serde_json::Value = serde_json::from_str(&evidence.canonical_ast)
+        .map_err(|error| format!("DDL evidence JSON: {error}"))?;
+    let field = |name: &str| {
+        ast.get("source_schema_defaults")
+            .and_then(|defaults| defaults.get(name))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| format!("CREATE evidence lacks source default {name}"))
+    };
+    Ok(crate::inventory::SchemaDefaults {
+        character_set: field("character_set")?,
+        collation: field("collation")?,
+    })
 }
 
 impl LiveDdlSemanticInventory {
