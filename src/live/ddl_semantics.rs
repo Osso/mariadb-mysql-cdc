@@ -693,7 +693,7 @@ impl DdlSemanticInventory for LiveDdlSemanticInventory {
     }
 }
 
-/// Evidence for a blocked CREATE TABLE whose recorded SQL names a MariaDB-only UCA-1400
+/// Evidence for a blocked CREATE TABLE whose recorded SQL names a parsed MariaDB-only UCA-1400
 /// collation, which MySQL 8 rejects (ERROR 1273), so that SQL cannot have created the table.
 /// Rebuilt from the raw statement and the recorded defaults alone, so a restart after the
 /// corrected CREATE reproduces the same evidence without reading the source.
@@ -713,13 +713,29 @@ pub fn corrected_uca1400_create_evidence(
         return Ok(None);
     };
     let defaults = recorded_source_schema_defaults(recorded)?;
+    let rejected = std::iter::once(&defaults.collation)
+        .chain(ast.collation.iter())
+        .chain(
+            ast.columns
+                .iter()
+                .filter_map(|column| column.collation.as_ref()),
+        )
+        .filter(|collation| collation.to_ascii_lowercase().contains("uca1400"))
+        .collect::<Vec<_>>();
+    let recorded_names_rejected = rejected.iter().any(|collation| {
+        recorded_sql.contains(&format!("COLLATE={collation}"))
+            || recorded_sql.contains(&format!("COLLATE {collation}"))
+    });
+    let all_mapped = rejected
+        .iter()
+        .all(|collation| !crate::sync_schema::canonical_collation(collation).contains("uca1400"));
+    if !recorded_names_rejected || !all_mapped {
+        return Ok(None);
+    }
     let transformation = transform::transform_fixture_create_table_with_defaults(ast, &defaults)?;
     let Some(generated_sql) = transformation.target_sql else {
         return Ok(None);
     };
-    if generated_sql.contains("uca1400") {
-        return Ok(None);
-    }
     Ok(Some(DdlSemanticEvidence {
         transformation_version: transformation.version.to_string(),
         generated_sql: Some(generated_sql),

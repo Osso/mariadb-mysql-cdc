@@ -2754,11 +2754,20 @@ fn blocked_uca1400_create() -> (
     super::super::super::ddl_semantics::DdlSemanticEvidence,
     super::super::super::ddl_semantics::DdlSemanticEvidence,
 ) {
+    blocked_uca1400_create_from(KG_FACET_TERMS_CREATE)
+}
+
+fn blocked_uca1400_create_from(
+    sql: &str,
+) -> (
+    super::super::super::ddl_semantics::DdlSemanticEvidence,
+    super::super::super::ddl_semantics::DdlSemanticEvidence,
+) {
     let corrected = RecordingSemanticInventory {
         absent_target_create_evidence: true,
         ..RecordingSemanticInventory::default()
     }
-    .capture_evidence(KG_FACET_TERMS_CREATE, "mysqld-bin.003745", 420_076_496)
+    .capture_evidence(sql, "mysqld-bin.003745", 420_076_496)
     .expect("fresh CREATE evidence");
     let mut recorded = corrected.clone();
     recorded.generated_sql = corrected
@@ -2796,6 +2805,15 @@ fn replay_blocked_create(
     inventory: &RecordingSemanticInventory,
     operations: &std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>,
 ) -> Result<Option<StructuredEventOutcome>, ApplyBinlogError> {
+    replay_blocked_create_sql(KG_FACET_TERMS_CREATE, journal, inventory, operations)
+}
+
+fn replay_blocked_create_sql(
+    sql: &str,
+    journal: &RecordingDdlReplayJournal,
+    inventory: &RecordingSemanticInventory,
+    operations: &std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>,
+) -> Result<Option<StructuredEventOutcome>, ApplyBinlogError> {
     let mut applier = crate::row::RowApplier::new(TransactionRecordingExecutor::with_operations(
         operations.clone(),
     ));
@@ -2809,7 +2827,7 @@ fn replay_blocked_create(
         error_code: 0,
         status_variables: Vec::new(),
         database_name: "fixture_cdc".to_string(),
-        sql_statement: KG_FACET_TERMS_CREATE.to_string(),
+        sql_statement: sql.to_string(),
     });
     let mut context = StreamEventContext {
         schema_resolver: &resolver,
@@ -2928,5 +2946,47 @@ fn blocked_create_without_uca1400_sql_is_not_rerun() {
         "{error:?}"
     );
     assert!(operations.borrow().is_empty(), "{:?}", operations.borrow());
+    assert_eq!(journal.evidence.borrow().as_ref(), Some(&corrected));
+}
+
+#[test]
+fn uca1400_table_comment_does_not_block_corrected_create_or_restart() {
+    let sql = KG_FACET_TERMS_CREATE.trim_end().replace(
+        "utf8mb4_uca1400_ai_ci",
+        "utf8mb4_uca1400_ai_ci COMMENT='uca1400'",
+    );
+    let (recorded, corrected) = blocked_uca1400_create_from(&sql);
+    assert!(
+        corrected
+            .generated_sql
+            .as_deref()
+            .is_some_and(|sql| sql.contains("COLLATE=utf8mb4_0900_ai_ci COMMENT='uca1400'")),
+        "{corrected:?}"
+    );
+
+    let operations = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let journal = blocked_journal(&operations, &recorded);
+    let inventory = observing(&[&recorded.pre_state, &corrected.expected_post_state]);
+    replay_blocked_create_sql(&sql, &journal, &inventory, &operations)
+        .expect("corrected CREATE recovery")
+        .expect("automatic DDL outcome");
+    assert_eq!(operations.borrow().first(), Some(&"EXEC"));
+    assert_eq!(journal.evidence.borrow().as_ref(), Some(&corrected));
+
+    let operations = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let journal = blocked_journal(&operations, &recorded);
+    let inventory = observing(&[&corrected.expected_post_state]);
+    replay_blocked_create_sql(&sql, &journal, &inventory, &operations)
+        .expect("restart recovery")
+        .expect("automatic DDL outcome");
+    assert_eq!(operations.borrow().first(), Some(&"RECOVER_BLOCKED"));
+    assert_eq!(
+        operations
+            .borrow()
+            .iter()
+            .filter(|op| **op == "EXEC")
+            .count(),
+        1
+    );
     assert_eq!(journal.evidence.borrow().as_ref(), Some(&corrected));
 }
