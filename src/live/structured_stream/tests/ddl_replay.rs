@@ -2744,3 +2744,170 @@ fn mariadb_only_ddl_routes_to_translation_pending() {
 
     assert!(manual.is_some());
 }
+
+const KG_FACET_TERMS_CREATE: &str =
+    include_str!("../../../../fixtures/ddl/create-kg-facet-terms.sql");
+
+/// A blocked kg_facet_terms CREATE whose recorded SQL named a MariaDB-only collation.
+fn blocked_uca1400_create(
+    inventory: &RecordingSemanticInventory,
+) -> super::super::super::ddl_semantics::DdlSemanticEvidence {
+    let fresh = inventory
+        .capture_evidence(KG_FACET_TERMS_CREATE, "mysqld-bin.003745", 420_076_496)
+        .expect("fresh CREATE evidence");
+    inventory.create_observed_state.replace(None);
+    let mut recorded = fresh.clone();
+    recorded.generated_sql = fresh
+        .generated_sql
+        .map(|sql| sql.replace("utf8mb4_0900_ai_ci", "utf8mb4_uca1400_ai_ci"));
+    recorded.expected_post_state = fresh
+        .expected_post_state
+        .replace("utf8mb4_0900_ai_ci", "utf8mb4_uca1400_ai_ci");
+    recorded
+}
+
+fn replay_blocked_create(
+    journal: &RecordingDdlReplayJournal,
+    inventory: &RecordingSemanticInventory,
+    operations: &std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>,
+) -> Result<Option<StructuredEventOutcome>, ApplyBinlogError> {
+    let mut applier = crate::row::RowApplier::new(TransactionRecordingExecutor::with_operations(
+        operations.clone(),
+    ));
+    let resolver = FixtureSchemaResolver;
+    let mut state = StructuredEventState::new(Some("fixture_cdc".to_string()));
+    let mut current_file = "mysqld-bin.000777".to_string();
+    let mut transaction = TargetTransaction::default();
+    let event = BinlogEvent::QueryEvent(QueryEvent {
+        thread_id: 1,
+        duration: 0,
+        error_code: 0,
+        status_variables: Vec::new(),
+        database_name: "fixture_cdc".to_string(),
+        sql_statement: KG_FACET_TERMS_CREATE.to_string(),
+    });
+    let mut context = StreamEventContext {
+        schema_resolver: &resolver,
+        state: &mut state,
+        target_transaction: &mut transaction,
+        checkpoint_store: Some(&NoopCheckpointStore),
+        transaction_checkpoint_table: Some("cdc.stream_checkpoint"),
+        transaction_checkpoint_name: Some("stream-binlog:test-source"),
+        current_file: &mut current_file,
+        group_config: TargetTransactionGroupConfig::default(),
+    };
+    handle_automatic_ddl_event(
+        &mut applier,
+        AutomaticDdlDependencies {
+            journal,
+            semantic_inventory: inventory,
+            source_identity: "production-source",
+        },
+        AutomaticDdlInput {
+            context: &mut context,
+            header: &event_header(2, 180),
+            event: &event,
+        },
+    )
+}
+
+/// An inventory whose target is absent until capture records the corrected CREATE's post-state.
+fn absent_kg_facet_terms_inventory() -> (
+    RecordingSemanticInventory,
+    super::super::super::ddl_semantics::DdlSemanticEvidence,
+) {
+    let probe = RecordingSemanticInventory {
+        absent_target_create_evidence: true,
+        ..RecordingSemanticInventory::default()
+    };
+    let recorded = blocked_uca1400_create(&probe);
+    let inventory = RecordingSemanticInventory {
+        absent_target_create_evidence: true,
+        observed_state: recorded.pre_state.clone(),
+        ..RecordingSemanticInventory::default()
+    };
+    (inventory, recorded)
+}
+
+#[test]
+fn blocked_create_with_absent_target_reexecutes_corrected_translation() {
+    let operations = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let (inventory, recorded) = absent_kg_facet_terms_inventory();
+    let journal = RecordingDdlReplayJournal::with_operations(operations.clone());
+    *journal.status.borrow_mut() = Some(DdlReplayStatus::Blocked);
+    *journal.evidence.borrow_mut() = Some(recorded);
+
+    replay_blocked_create(&journal, &inventory, &operations)
+        .expect("corrected CREATE recovery")
+        .expect("automatic DDL outcome");
+
+    assert_eq!(
+        operations.borrow().as_slice(),
+        &[
+            "EXEC",
+            "RECOVER_BLOCKED",
+            "BEGIN",
+            "LOCK_CHECKPOINT",
+            "EXEC",
+            "CHECKPOINT",
+            "COMMIT",
+        ]
+    );
+    let stored = journal.evidence.borrow().clone().unwrap();
+    assert!(
+        stored
+            .generated_sql
+            .as_deref()
+            .is_some_and(|sql| sql.ends_with("COLLATE=utf8mb4_0900_ai_ci")),
+        "{stored:?}"
+    );
+    assert!(!stored.expected_post_state.contains("uca1400"));
+    assert_eq!(*journal.status.borrow(), Some(DdlReplayStatus::Applied));
+}
+
+#[test]
+fn blocked_create_with_unchanged_translation_stays_blocked_without_replay() {
+    let operations = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let (inventory, mut recorded) = absent_kg_facet_terms_inventory();
+    let fresh = RecordingSemanticInventory {
+        absent_target_create_evidence: true,
+        ..RecordingSemanticInventory::default()
+    }
+    .capture_evidence(KG_FACET_TERMS_CREATE, "mysqld-bin.003745", 420_076_496)
+    .expect("fresh CREATE evidence");
+    recorded.generated_sql = fresh.generated_sql;
+    let journal = RecordingDdlReplayJournal::with_operations(operations.clone());
+    *journal.status.borrow_mut() = Some(DdlReplayStatus::Blocked);
+    *journal.evidence.borrow_mut() = Some(recorded.clone());
+
+    let error = replay_blocked_create(&journal, &inventory, &operations)
+        .expect_err("same translation must not be retried");
+
+    assert!(
+        matches!(error, ApplyBinlogError::DdlBlocked(_)),
+        "{error:?}"
+    );
+    assert!(operations.borrow().is_empty(), "{:?}", operations.borrow());
+    assert_eq!(journal.evidence.borrow().as_ref(), Some(&recorded));
+    assert_eq!(*journal.status.borrow(), Some(DdlReplayStatus::Blocked));
+}
+
+#[test]
+fn blocked_create_with_changed_target_stays_blocked_without_replay() {
+    let operations = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let (mut inventory, recorded) = absent_kg_facet_terms_inventory();
+    inventory.observed_state = "partially created".to_string();
+    let journal = RecordingDdlReplayJournal::with_operations(operations.clone());
+    *journal.status.borrow_mut() = Some(DdlReplayStatus::Blocked);
+    *journal.evidence.borrow_mut() = Some(recorded.clone());
+
+    let error = replay_blocked_create(&journal, &inventory, &operations)
+        .expect_err("divergent target must not be replayed");
+
+    assert!(
+        matches!(error, ApplyBinlogError::DdlBlocked(_)),
+        "{error:?}"
+    );
+    assert!(operations.borrow().is_empty(), "{:?}", operations.borrow());
+    assert_eq!(journal.evidence.borrow().as_ref(), Some(&recorded));
+}

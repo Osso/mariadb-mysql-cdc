@@ -750,9 +750,10 @@ fn render_column_type(column_type: &str) -> String {
 
 fn render_column_encoding(character_set: Option<&str>, collation: Option<&str>) -> String {
     match (character_set, collation) {
-        (Some(character_set), Some(collation)) => {
-            format!(" CHARACTER SET {character_set} COLLATE {collation}")
-        }
+        (Some(character_set), Some(collation)) => format!(
+            " CHARACTER SET {character_set} COLLATE {}",
+            crate::sync_schema::canonical_collation(collation)
+        ),
         _ => String::new(),
     }
 }
@@ -1782,7 +1783,10 @@ fn render_create_schema_defaults(
     if let (Some(character_set), Some(collation)) =
         (ast.character_set.as_deref(), ast.collation.as_deref())
     {
-        return format!(" DEFAULT CHARACTER SET={character_set} COLLATE={collation}");
+        return format!(
+            " DEFAULT CHARACTER SET={character_set} COLLATE={}",
+            crate::sync_schema::canonical_collation(collation)
+        );
     }
     if let Some(character_set) = ast.character_set.as_deref() {
         return defaults.map_or_else(
