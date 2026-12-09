@@ -534,6 +534,22 @@ resolution outside this runtime slice. Until that resolution is proven, the
 process remains alive at the unchanged checkpoint and retries the barrier; it
 never skips the source event or falls back to raw SQL.
 
+### Blocked CREATE TABLE retry after a translator fix
+
+One `blocked` form recovers automatically. A modeled CREATE TABLE whose recorded
+SQL failed on the target is retried when both hold: the observed target still
+equals the recorded immutable pre-state (MySQL 8 CREATE TABLE is atomic, so the
+failed attempt changed nothing), and the current translator renders different
+SQL from the recorded `generated_sql`. The runtime captures fresh evidence,
+executes the new SQL, requires the target to equal the fresh expected
+post-state, stores the fresh evidence through the `blocked` → `applied`
+recovery, and checkpoints. An unchanged translation or any other target state
+keeps the row `blocked`.
+
+Explicit MariaDB UCA-1400 table or column collations render as their MySQL 8
+equivalents (`utf8mb4_uca1400_ai_ci` → `utf8mb4_0900_ai_ci`), the same mapping
+the resolved source defaults use.
+
 ## Runtime grant contract
 
 Required live-stream control-plane scopes are separate from the application-schema
