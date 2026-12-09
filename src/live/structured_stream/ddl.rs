@@ -286,18 +286,7 @@ where
         header: _,
         event,
     } = input;
-    let mode = match event {
-        BinlogEvent::QueryEvent(query) => {
-            super::super::query_charset_context::decode_query_charset_context(
-                &query.status_variables,
-            )
-            .map(|context| super::super::query_charset_context::SourceSqlMode(context.sql_mode))
-            .map_err(|error| {
-                ApplyBinlogError::DdlBlocked(format!("DDL SQL mode context: {error}"))
-            })?
-        }
-        _ => super::super::query_charset_context::SourceSqlMode(None),
-    };
+    let mode = source_sql_mode(event)?;
     let create_table_requires_evidence_sql =
         super::super::ddl_semantics::parse_ddl_operation_with_mode(&ddl_event.raw_sql, mode)
             .is_ok_and(|operation| operation.create_table_ast.is_some());
@@ -562,11 +551,78 @@ where
     S: DdlSemanticInventory,
 {
     let evidence =
-        verified_blocked_recovery_evidence(journal, semantic_inventory, ddl_event, event)?;
+        match corrected_blocked_create(executor, journal, semantic_inventory, ddl_event, event)? {
+            Some(evidence) => evidence,
+            None => {
+                verified_blocked_recovery_evidence(journal, semantic_inventory, ddl_event, event)?
+            }
+        };
     journal
         .recover_blocked(ddl_event, &evidence)
         .map_err(ApplyBinlogError::Statement)?;
     finalize_automatic_ddl_checkpoint(executor, journal, context, event, ddl_event)
+}
+
+/// Completes a blocked CREATE TABLE whose recorded SQL MySQL 8 rejected for a UCA-1400
+/// collation. CREATE TABLE is atomic, so a target still at the recorded pre-state runs the
+/// corrected SQL; a target already at the corrected post-state (restart after that CREATE)
+/// only records it.
+fn corrected_blocked_create<E, J, S>(
+    executor: &E,
+    journal: &J,
+    semantic_inventory: &S,
+    ddl_event: &DdlEvent,
+    event: &BinlogEvent,
+) -> Result<Option<DdlSemanticEvidence>, ApplyBinlogError>
+where
+    E: TransactionalTargetExecutor,
+    J: DdlReplayJournal,
+    S: DdlSemanticInventory,
+{
+    let recorded = read_blocked_evidence(journal, ddl_event)?;
+    let Some(corrected) = semantic_inventory
+        .corrected_blocked_create_evidence(&ddl_event.raw_sql, &recorded)
+        .map_err(ApplyBinlogError::DdlBlocked)?
+    else {
+        return Ok(None);
+    };
+    validate_source_mode_on_replay(&recorded, event)?;
+    let observed = semantic_inventory
+        .observe_target_state_with_evidence(&ddl_event.raw_sql, &recorded)
+        .map_err(ApplyBinlogError::Statement)?;
+    if observed == recorded.pre_state && corrected.expected_post_state != recorded.pre_state {
+        let transformation = DdlTransformation {
+            version: DDL_TRANSFORMATION_VERSION,
+            target_sql: corrected.generated_sql.clone(),
+        };
+        execute_transformed_ddl(executor, ddl_event, transformation)?;
+        let post = semantic_inventory
+            .observe_target_state_with_evidence(&ddl_event.raw_sql, &corrected)
+            .map_err(ApplyBinlogError::Statement)?;
+        if post != corrected.expected_post_state {
+            return Err(ApplyBinlogError::DdlBlocked(format!(
+                "corrected CREATE TABLE postcondition differs at {}:{}",
+                ddl_event.binlog_file, ddl_event.event_start_position
+            )));
+        }
+    } else if observed != corrected.expected_post_state {
+        return Err(ApplyBinlogError::DdlBlocked(format!(
+            "blocked automatic DDL remains divergent at {}:{}",
+            ddl_event.binlog_file, ddl_event.event_start_position
+        )));
+    }
+    Ok(Some(corrected))
+}
+
+fn source_sql_mode(
+    event: &BinlogEvent,
+) -> Result<super::super::query_charset_context::SourceSqlMode, ApplyBinlogError> {
+    let BinlogEvent::QueryEvent(query) = event else {
+        return Ok(super::super::query_charset_context::SourceSqlMode(None));
+    };
+    super::super::query_charset_context::decode_query_charset_context(&query.status_variables)
+        .map(|context| super::super::query_charset_context::SourceSqlMode(context.sql_mode))
+        .map_err(|error| ApplyBinlogError::DdlBlocked(format!("DDL SQL mode context: {error}")))
 }
 
 /// Exact events whose recorded translation named a JSON alias CHECK and hit MySQL's

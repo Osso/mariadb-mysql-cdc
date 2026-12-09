@@ -4049,3 +4049,105 @@ fn production_create_table_with_table_comment_transforms_to_mysql8_sql() {
     let unsupported = source_sql.replace("read again'", "read again' ROW_FORMAT=DYNAMIC");
     assert!(inventory.transform_sql(&unsupported).is_err());
 }
+
+const KG_FACET_TERMS_CREATE: &str = include_str!("../../../fixtures/ddl/create-kg-facet-terms.sql");
+
+fn explicit_create_evidence(source_sql: &str) -> DdlSemanticEvidence {
+    let operation = parse_ddl_operation(source_sql).expect("CREATE operation");
+    let coordinate = crate::inventory::SourceMasterCoordinate {
+        file: "mysqld-bin.003745".to_string(),
+        position: 1,
+    };
+    build_fenced_create_table_evidence(
+        &operation,
+        &absent_target(),
+        &crate::inventory::SchemaDefaults {
+            character_set: "utf8mb4".to_string(),
+            collation: "utf8mb4_unicode_ci".to_string(),
+        },
+        "mysqld-bin.003745",
+        420_076_496,
+        &coordinate,
+        &coordinate,
+    )
+    .expect("explicit-collation CREATE evidence")
+}
+
+#[test]
+fn explicit_uca1400_table_collation_renders_mysql8_collation() {
+    let evidence = explicit_create_evidence(KG_FACET_TERMS_CREATE);
+
+    assert_eq!(
+        evidence.generated_sql.as_deref(),
+        Some(
+            "CREATE TABLE `kg_facet_terms` (\
+`id` INT UNSIGNED NOT NULL AUTO_INCREMENT, \
+`facet_type` VARCHAR(16) NOT NULL, \
+`value` VARCHAR(64) NOT NULL, \
+PRIMARY KEY (`id`), \
+UNIQUE KEY `uq_facet_term` (`facet_type`, `value`)\
+) ENGINE=InnoDB DEFAULT CHARACTER SET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci"
+        )
+    );
+    let state: serde_json::Value =
+        serde_json::from_str(&evidence.expected_post_state).expect("post-state JSON");
+    assert_eq!(state["definition"]["collation"], "utf8mb4_0900_ai_ci");
+    assert_eq!(column(&state, "value")["collation"], "utf8mb4_0900_ai_ci");
+    assert!(!evidence.expected_post_state.contains("uca1400"));
+}
+
+#[test]
+fn explicit_uca1400_column_collation_renders_mysql8_collation() {
+    let evidence = explicit_create_evidence(
+        "CREATE TABLE `terms` (`id` INT NOT NULL, \
+`value` VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_uca1400_as_cs NOT NULL, \
+PRIMARY KEY (`id`)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci",
+    );
+
+    let sql = evidence.generated_sql.expect("generated CREATE");
+    assert!(
+        sql.contains(
+            "`value` VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_cs NOT NULL"
+        ),
+        "{sql}"
+    );
+    let state: serde_json::Value =
+        serde_json::from_str(&evidence.expected_post_state).expect("post-state JSON");
+    assert_eq!(column(&state, "value")["collation"], "utf8mb4_0900_as_cs");
+    assert_eq!(state["definition"]["collation"], "utf8mb4_unicode_ci");
+}
+
+#[test]
+fn corrected_uca1400_evidence_rebuilds_database_default_create_from_recorded_defaults() {
+    let sql = "CREATE TABLE `terms` (`id` INT NOT NULL, \
+`value` VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_uca1400_as_cs NOT NULL, \
+PRIMARY KEY (`id`)) ENGINE=InnoDB";
+    let operation = parse_ddl_operation(sql).expect("CREATE operation");
+    let fresh = canonical::build_resolved_create_table_evidence(
+        &operation,
+        &absent_target(),
+        &crate::inventory::SchemaDefaults {
+            character_set: "utf8mb4".to_string(),
+            collation: "utf8mb4_0900_ai_ci".to_string(),
+        },
+    )
+    .expect("database-default CREATE evidence");
+    let mut recorded = fresh.clone();
+    recorded.generated_sql = fresh
+        .generated_sql
+        .as_ref()
+        .map(|sql| sql.replace("utf8mb4_0900_as_cs", "utf8mb4_uca1400_as_cs"));
+    recorded.expected_post_state = fresh
+        .expected_post_state
+        .replace("utf8mb4_0900_as_cs", "utf8mb4_uca1400_as_cs");
+
+    let corrected = corrected_uca1400_create_evidence(sql, &recorded, "globalcomix")
+        .expect("corrected evidence")
+        .expect("UCA-1400 SQL is corrected");
+
+    assert_eq!(corrected, fresh);
+    assert_eq!(
+        corrected_uca1400_create_evidence(sql, &fresh, "globalcomix").expect("no correction"),
+        None
+    );
+}

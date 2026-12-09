@@ -504,6 +504,11 @@ pub(crate) fn expected_create_table_post_state(
     defaults: &crate::inventory::SchemaDefaults,
     target_schema: &str,
 ) -> Result<String, String> {
+    // MySQL 8 reports the converged collation the rendered CREATE names.
+    let defaults = &crate::inventory::SchemaDefaults {
+        character_set: defaults.character_set.clone(),
+        collation: crate::sync_schema::canonical_collation(&defaults.collation),
+    };
     let table = crate::inventory::TableInventory {
         name: ast.name.clone(),
         table_type: "BASE TABLE".to_string(),
@@ -522,9 +527,10 @@ pub(crate) fn expected_create_table_post_state(
                     .unwrap_or_default()
                     .to_ascii_lowercase();
                 let (character_set, collation) = match (&column.character_set, &column.collation) {
-                    (Some(character_set), Some(collation)) => {
-                        (Some(character_set.clone()), Some(collation.clone()))
-                    }
+                    (Some(character_set), Some(collation)) => (
+                        Some(character_set.clone()),
+                        Some(crate::sync_schema::canonical_collation(collation)),
+                    ),
                     _ => column_default_encoding(
                         &data_type,
                         &defaults.character_set,
@@ -1539,9 +1545,10 @@ fn expected_added_column(
         .ok_or_else(|| format!("ALTER TABLE target `{table_name}` has no default collation"))?;
     let table_character_set = table_collation.split('_').next().unwrap_or(table_collation);
     let (character_set, collation) = match (&column.character_set, &column.collation) {
-        (Some(character_set), Some(collation)) => {
-            (Some(character_set.clone()), Some(collation.clone()))
-        }
+        (Some(character_set), Some(collation)) => (
+            Some(character_set.clone()),
+            Some(crate::sync_schema::canonical_collation(collation)),
+        ),
         _ => column_default_encoding(&column.data_type, table_character_set, table_collation),
     };
     let (default_value, extra) = match &column.generated {

@@ -530,9 +530,29 @@ immutable evidence and target state. Do not apply an operator-authored SQL
 statement or mutate the journal to bypass the barrier. A `translation_pending`
 row is cleared only by translator code becoming available and automatic
 promotion; a `blocked` row requires an explicitly reviewed product/operations
-resolution outside this runtime slice. Until that resolution is proven, the
+resolution outside this runtime slice, except the UCA-1400 CREATE TABLE form
+described below. Until that resolution is proven, the
 process remains alive at the unchanged checkpoint and retries the barrier; it
 never skips the source event or falls back to raw SQL.
+
+### Blocked CREATE TABLE with a UCA-1400 collation
+
+One `blocked` form recovers automatically. Its recorded `generated_sql` is a
+modeled CREATE TABLE that names a MariaDB-only UCA-1400 collation, which MySQL 8
+rejects (ERROR 1273), so that SQL cannot have created the table. The runtime
+rebuilds the corrected SQL and expected post-state from the raw statement and
+the recorded `source_schema_defaults` only, with no source read, and admits the
+row only when the recorded SQL differs from the corrected SQL in exactly its
+parsed UCA-1400 `COLLATE` clauses. When the target
+still equals the recorded pre-state (CREATE TABLE is atomic), it runs the
+corrected SQL and requires the corrected post-state. When the target already
+equals the corrected post-state (a restart after that CREATE), it runs nothing.
+Both cases store the corrected evidence through the `blocked` → `applied`
+recovery and checkpoint. Any other target state stays `blocked`.
+
+Explicit MariaDB UCA-1400 table or column collations render as their MySQL 8
+equivalents (`utf8mb4_uca1400_ai_ci` → `utf8mb4_0900_ai_ci`), the same mapping
+the resolved source defaults use.
 
 ## Runtime grant contract
 
