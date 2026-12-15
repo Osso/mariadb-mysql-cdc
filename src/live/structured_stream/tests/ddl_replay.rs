@@ -1,4 +1,5 @@
 use super::*;
+use crate::live::ddl_semantics::DDL_TRANSFORMATION_VERSION;
 
 const REPLICATED_CTAS_CREATE_SQL: &str = "CREATE TABLE `artists_total_projects_bak_20261127` (\n  `id` mediumint(8) unsigned NOT NULL DEFAULT 0,\n  `total_projects` mediumint(3) unsigned NOT NULL DEFAULT 0\n)";
 const REPLICATED_CTAS_QUERY_END: u64 = 241_148_243;

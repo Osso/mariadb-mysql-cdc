@@ -936,7 +936,7 @@ fn drop_and_readd_resets_existing_values_with_equal_schema() {
         "root",
         ROOT_PASSWORD,
         "USE zero_ddl_fixture; \
-         ALTER TABLE source_seed DROP COLUMN IF EXISTS VALUE_TEXT, ADD COLUMN value_text VARCHAR(32) NULL; \
+         ALTER TABLE source_seed ADD COLUMN value_text VARCHAR(32) NULL, DROP COLUMN IF EXISTS VALUE_TEXT; \
          INSERT INTO later_rows VALUES (103, 'after column reset');",
     );
     wait_for_later_row(&fixture, 103);
@@ -1115,6 +1115,9 @@ fn assert_equal_schema_reset_crash(failpoint: &str, boundary: &str, target_value
         "{stderr}"
     );
     assert_reset_crash_state(target, "prepared", target_value);
+    let alter_count_query = "SHOW GLOBAL STATUS LIKE 'Com_alter_table';";
+    let alter_count = target.sql("root", ROOT_PASSWORD, alter_count_query);
+    assert!(!alter_count.trim().is_empty());
     for _ in 0..2 {
         let restarted = run_stream(
             fixture.source_port,
@@ -1132,6 +1135,10 @@ fn assert_equal_schema_reset_crash(failpoint: &str, boundary: &str, target_value
             "{stderr}"
         );
         assert_reset_crash_state(target, "blocked", target_value);
+        assert_eq!(
+            target.sql("root", ROOT_PASSWORD, alter_count_query),
+            alter_count
+        );
         assert_eq!(
             target.sql("root", ROOT_PASSWORD, &checkpoint_query),
             checkpoint

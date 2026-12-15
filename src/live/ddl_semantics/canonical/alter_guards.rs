@@ -7,7 +7,7 @@ use crate::live::ddl_semantics::model::{
 };
 use std::collections::{HashMap, HashSet};
 
-#[derive(Clone, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 enum AlterObject {
     Column(String),
     Index(String),
@@ -42,7 +42,7 @@ impl AlterObject {
     }
 }
 
-fn addition(clause: &ParsedAlterClause) -> Option<(AlterObject, bool)> {
+fn added_object(clause: &ParsedAlterClause) -> Option<(AlterObject, bool)> {
     match clause {
         ParsedAlterClause::AddColumn(column) => {
             Some((AlterObject::column(&column.name), column.if_not_exists))
@@ -59,7 +59,7 @@ fn addition(clause: &ParsedAlterClause) -> Option<(AlterObject, bool)> {
     }
 }
 
-fn drop(clause: &ParsedAlterClause) -> Option<(AlterObject, bool)> {
+fn dropped_object(clause: &ParsedAlterClause) -> Option<(AlterObject, bool)> {
     match clause {
         ParsedAlterClause::DropColumn(column) => {
             Some((AlterObject::column(&column.name), column.if_exists))
@@ -71,7 +71,7 @@ fn drop(clause: &ParsedAlterClause) -> Option<(AlterObject, bool)> {
     }
 }
 
-fn maria_db_repeats_add(previous: &ParsedAlterClause, current: &ParsedAlterClause) -> bool {
+fn repeats_addition(previous: &ParsedAlterClause, current: &ParsedAlterClause) -> bool {
     match (previous, current) {
         (ParsedAlterClause::AddColumn(_), ParsedAlterClause::AddColumn(_)) => true,
         (
@@ -88,68 +88,102 @@ pub(in super::super) fn effective_alter_clauses(
     target: &SemanticSchemaSnapshot,
     ast: &ParsedAlterTableAst,
 ) -> Result<Vec<usize>, String> {
-    let dropped: HashSet<_> = ast
+    let dropped = ast
         .clauses
         .iter()
-        .filter_map(|clause| drop(clause).map(|(object, _)| object))
+        .filter_map(dropped_object)
+        .map(|(object, _)| object)
         .collect();
-    let mut additions = HashMap::new();
-    let mut drops = HashSet::new();
-    let mut independent_guards = HashMap::new();
+    let mut selection = GuardSelection {
+        dropped,
+        ..GuardSelection::default()
+    };
     let mut effective = Vec::with_capacity(ast.clauses.len());
-    let mut early_drops = HashMap::new();
     for (position, clause) in ast.clauses.iter().enumerate() {
-        if let Some((object, guarded)) = addition(clause) {
-            let exists = guarded && object.exists(target, &ast.table)?;
-            if guarded && !dropped.contains(&object) {
-                independent_guards
-                    .entry(object.clone())
-                    .or_insert((position, exists));
-            }
-            if exists || !record_addition(ast, &mut additions, object, position, guarded)? {
-                continue;
-            }
+        let order = if let Some(addition) = added_object(clause) {
+            selection
+                .select_addition(ast, target, position, addition)?
+                .then_some((position, true))
+        } else if let Some(drop) = dropped_object(clause) {
+            selection.select_drop(ast, target, position, drop)?
+        } else {
+            Some((position, true))
+        };
+        if let Some(order) = order {
+            effective.push((order, position));
         }
-        if let Some((object, guarded)) = drop(clause) {
-            if guarded && (!object.exists(target, &ast.table)? || drops.contains(&object)) {
-                continue;
-            }
-            // Both engines remove the old object before inserting its replacement.
-            if let Some(&add_position) = additions.get(&object) {
-                early_drops.insert(position, add_position);
-            }
-            if !drops.insert(object) {
-                return Err(format!("ALTER TABLE `{}` has conflicting drops", ast.table));
-            }
-        }
-        effective.push(position);
     }
-    effective.sort_by_key(|index| match early_drops.get(index) {
-        Some(add_position) => (*add_position, false),
-        None => (*index, true),
-    });
-    validate_independent_guards(target, ast, &independent_guards, &effective)?;
+    effective.sort_unstable();
+    let effective = effective
+        .into_iter()
+        .map(|(_, position)| position)
+        .collect::<Vec<_>>();
+    validate_independent_guards(target, ast, &selection.independent_guards, &effective)?;
     Ok(effective)
 }
 
-fn record_addition(
-    ast: &ParsedAlterTableAst,
-    additions: &mut HashMap<AlterObject, usize>,
-    object: AlterObject,
-    position: usize,
-    guarded: bool,
-) -> Result<bool, String> {
-    if let Some(&previous) = additions.get(&object) {
-        if guarded && maria_db_repeats_add(&ast.clauses[previous], &ast.clauses[position]) {
-            return Ok(false);
+#[derive(Default)]
+struct GuardSelection {
+    dropped: HashSet<AlterObject>,
+    additions: HashMap<AlterObject, usize>,
+    effective_drops: HashSet<AlterObject>,
+    independent_guards: HashMap<AlterObject, (usize, bool)>,
+}
+
+impl GuardSelection {
+    fn select_addition(
+        &mut self,
+        ast: &ParsedAlterTableAst,
+        target: &SemanticSchemaSnapshot,
+        position: usize,
+        (object, guarded): (AlterObject, bool),
+    ) -> Result<bool, String> {
+        if guarded {
+            let exists = object.exists(target, &ast.table)?;
+            if !self.dropped.contains(&object) {
+                self.independent_guards
+                    .entry(object.clone())
+                    .or_insert((position, exists));
+            }
+            if exists {
+                return Ok(false);
+            }
         }
-        return Err(format!(
-            "ALTER TABLE `{}` has conflicting additions",
-            ast.table
-        ));
+        if let Some(&previous) = self.additions.get(&object) {
+            if guarded && repeats_addition(&ast.clauses[previous], &ast.clauses[position]) {
+                return Ok(false);
+            }
+            return Err(format!(
+                "ALTER TABLE `{}` has conflicting additions for {object:?}",
+                ast.table
+            ));
+        }
+        self.additions.insert(object, position);
+        Ok(true)
     }
-    additions.insert(object, position);
-    Ok(true)
+
+    fn select_drop(
+        &mut self,
+        ast: &ParsedAlterTableAst,
+        target: &SemanticSchemaSnapshot,
+        position: usize,
+        (object, guarded): (AlterObject, bool),
+    ) -> Result<Option<(usize, bool)>, String> {
+        let duplicate = self.effective_drops.contains(&object);
+        if guarded && (duplicate || !object.exists(target, &ast.table)?) {
+            return Ok(None);
+        }
+        if duplicate {
+            return Err(format!(
+                "ALTER TABLE `{}` has conflicting drops for {object:?}",
+                ast.table
+            ));
+        }
+        // Both engines remove the old object before inserting its replacement.
+        let order = self.additions.get(&object).copied().unwrap_or(position);
+        self.effective_drops.insert(object);
+        Ok(Some((order, false)))
+    }
 }
 
 fn validate_independent_guards(
@@ -168,30 +202,7 @@ fn validate_independent_guards(
             ast.table
         ));
     }
-    for &position in effective {
-        match &ast.clauses[position] {
-            ParsedAlterClause::DropColumn(column)
-                if column.if_exists && !ast.adds_column(&column.name) =>
-            {
-                return Err(
-                    "guarded ALTER final additions exist but dropped column remains".into(),
-                );
-            }
-            ParsedAlterClause::DropIndex(index) if index.if_exists => {
-                let object = AlterObject::index(&index.name);
-                let paired = ast
-                    .clauses
-                    .iter()
-                    .any(|clause| matches!(addition(clause), Some((added, _)) if added == object));
-                if !paired {
-                    return Err(
-                        "guarded ALTER final additions exist but dropped index remains".into(),
-                    );
-                }
-            }
-            _ => (),
-        }
-    }
+    validate_converged_drops(ast, effective)?;
     if ast.algorithm == Some(ParsedAlterAlgorithm::Instant) {
         validate_guarded_instant_add_positions(target, ast)?;
     }
@@ -206,6 +217,32 @@ fn validate_independent_guards(
     }
     if final_state != *target {
         return Err("guarded ALTER additions exist but final state is partial".into());
+    }
+    Ok(())
+}
+
+fn validate_converged_drops(ast: &ParsedAlterTableAst, effective: &[usize]) -> Result<(), String> {
+    let added: HashSet<_> = ast
+        .clauses
+        .iter()
+        .filter_map(added_object)
+        .map(|(object, _)| object)
+        .collect();
+    for &position in effective {
+        let Some((object, true)) = dropped_object(&ast.clauses[position]) else {
+            continue;
+        };
+        if added.contains(&object) {
+            continue;
+        }
+        let kind = match object {
+            AlterObject::Column(_) => "column",
+            AlterObject::Index(_) => "index",
+            AlterObject::Check(_) => unreachable!("CHECK drops are not modeled"),
+        };
+        return Err(format!(
+            "guarded ALTER final additions exist but dropped {kind} remains"
+        ));
     }
     Ok(())
 }
