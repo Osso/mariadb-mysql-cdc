@@ -1059,7 +1059,7 @@ fn reset_verifies_without_the_skipped_guarded_json_alias() {
         "root", ROOT_PASSWORD,
         "USE zero_ddl_fixture;
          ALTER TABLE t ADD COLUMN c VARCHAR(16) NULL, ADD COLUMN IF NOT EXISTS c JSON DEFAULT NULL, DROP COLUMN IF EXISTS c;
-         INSERT INTO later_rows VALUES (105, 'after skipping the guarded JSON add');",
+         INSERT INTO later_rows VALUES (105, 'after skipped JSON add');",
     );
     wait_for_later_row(&fixture, 105);
     for db in [&fixture.source, &fixture.target] {
