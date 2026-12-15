@@ -127,25 +127,6 @@ fn drop_and_readd_with_absent_unguarded_drop_fails() {
 }
 
 #[test]
-fn reset_uses_pre_statement_guard_for_dropped_index() {
-    let expected = hot_takes_with(&["d", "c"]);
-    let mut target = expected.clone();
-    let mut index = fixture_index(0);
-    index.table = "home_feed_hot_takes".into();
-    index.name = "ux".into();
-    index.unique = true;
-    index.columns[0].name = "d".into();
-    index.columns[0].prefix_length = None;
-    target.inventory.indexes.push(index);
-    assert_drop_and_readd_sql(
-        "ALTER TABLE home_feed_hot_takes DROP COLUMN c, ADD COLUMN c VARCHAR(16) NULL, DROP INDEX ux, ADD UNIQUE KEY IF NOT EXISTS ux (d)",
-        &target,
-        &expected,
-        "ALTER TABLE `home_feed_hot_takes` DROP COLUMN `c`, ADD COLUMN `c` VARCHAR(16) NULL DEFAULT NULL, DROP INDEX `ux`",
-    );
-}
-
-#[test]
 fn guarded_add_then_drop_of_absent_column_keeps_add() {
     let sql = "ALTER TABLE home_feed_hot_takes ADD COLUMN IF NOT EXISTS c VARCHAR(16) NULL, DROP COLUMN IF EXISTS c";
     let absent = hot_takes_with(&[]);
@@ -175,40 +156,69 @@ fn guarded_reset_deduplicates_case_variants_of_the_add() {
 }
 
 #[test]
-fn guarded_reset_deduplicates_index_and_drop_guards() {
-    let target = hot_takes_with(&["d", "c"]);
-    let mut expected = target.clone();
-    let mut index = fixture_index(0);
-    index.table = "home_feed_hot_takes".into();
-    index.name = "ux".into();
-    index.unique = true;
-    index.columns[0].name = "d".into();
-    index.columns[0].prefix_length = None;
-    expected.inventory.indexes.push(index);
-    assert_drop_and_readd_sql(
-        "ALTER TABLE home_feed_hot_takes DROP COLUMN IF EXISTS c, DROP COLUMN IF EXISTS C, ADD COLUMN c VARCHAR(16) NULL, ADD UNIQUE KEY IF NOT EXISTS ux (d), DROP INDEX IF EXISTS UX, ADD UNIQUE KEY IF NOT EXISTS UX (c)",
+fn reset_with_foreign_key_and_guarded_key_blocks() {
+    let mut target = reset_inventory();
+    let mut parent = target.inventory.tables[0].clone();
+    parent.name = "p".into();
+    parent.columns.truncate(1);
+    target.inventory.tables.push(parent);
+    assert_mixed_reset_blocks(
+        "ALTER TABLE t ADD COLUMN c VARCHAR(16) NULL, DROP COLUMN IF EXISTS c, ADD CONSTRAINT fk_p FOREIGN KEY (id) REFERENCES p(id) ON DELETE RESTRICT, ADD KEY IF NOT EXISTS fk_p (d)",
         &target,
-        &expected,
-        "ALTER TABLE `home_feed_hot_takes` DROP COLUMN `c`, ADD COLUMN `c` VARCHAR(16) NULL DEFAULT NULL, ADD UNIQUE KEY `ux` (`d`)",
     );
 }
 
 #[test]
-fn conflicting_key_types_stay_blocked() {
-    let sql = "ALTER TABLE home_feed_hot_takes DROP COLUMN c, ADD COLUMN c VARCHAR(16) NULL, ADD KEY ux (d), ADD UNIQUE KEY IF NOT EXISTS UX (d)";
-    let target = hot_takes_with(&["d", "c"]);
-    let operation = parse_ddl_operation(sql).unwrap();
-    assert!(transform_production_alter_table_with_target(sql, &target).is_err());
-    assert!(build_semantic_evidence(&operation, &target, &target).is_err());
+fn text_reset_with_guarded_unique_key_blocks() {
+    assert_mixed_reset_blocks(
+        "ALTER TABLE t ADD COLUMN c TEXT NULL, DROP COLUMN IF EXISTS c, ADD UNIQUE KEY IF NOT EXISTS ux (c)",
+        &reset_inventory(),
+    );
 }
 
 #[test]
-fn reset_with_unmodeled_primary_key_drop_stays_blocked() {
-    let sql = "ALTER TABLE home_feed_hot_takes DROP COLUMN c, ADD COLUMN c VARCHAR(16) NULL, DROP INDEX IF EXISTS `PRIMARY`";
-    let target = hot_takes_with(&["c"]);
+fn reset_with_other_index_clauses_blocks() {
+    let target = reset_inventory();
+    for clauses in [
+        "DROP INDEX ux, ADD UNIQUE KEY IF NOT EXISTS ux (d)",
+        "ADD UNIQUE KEY IF NOT EXISTS ux (d), DROP INDEX IF EXISTS UX, ADD UNIQUE KEY IF NOT EXISTS UX (c)",
+        "ADD KEY ux (d), ADD UNIQUE KEY IF NOT EXISTS UX (d)",
+        "DROP INDEX IF EXISTS `PRIMARY`",
+    ] {
+        let sql = format!("ALTER TABLE t DROP COLUMN c, ADD COLUMN c VARCHAR(16) NULL, {clauses}");
+        assert_mixed_reset_blocks(&sql, &target);
+    }
+}
+
+fn assert_mixed_reset_blocks(sql: &str, target: &SemanticSchemaSnapshot) {
+    let reason = "DROP COLUMN `c` re-adds the same column in one ALTER";
     let operation = parse_ddl_operation(sql).unwrap();
-    assert!(transform_production_alter_table_with_target(sql, &target).is_err());
-    assert!(build_semantic_evidence(&operation, &target, &target).is_err());
+    assert_eq!(
+        transform_production_alter_table_with_target(sql, target).unwrap_err(),
+        reason,
+        "{sql}"
+    );
+    assert_eq!(
+        build_semantic_evidence(&operation, target, target).unwrap_err(),
+        reason,
+        "{sql}"
+    );
+}
+
+fn reset_inventory() -> SemanticSchemaSnapshot {
+    let mut target = hot_takes_with(&["d", "c"]);
+    let table = &mut target.inventory.tables[0];
+    table.name = "t".into();
+    table.columns.remove(1);
+    for (position, column) in table.columns.iter_mut().enumerate() {
+        column.ordinal_position = position as u32 + 1;
+        column.column_type = "int".into();
+        column.data_type = "int".into();
+        column.character_set = None;
+        column.collation = None;
+        column.extra.clear();
+    }
+    target
 }
 
 fn assert_drop_and_readd_sql(

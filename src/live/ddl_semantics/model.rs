@@ -258,6 +258,15 @@ pub enum ParsedAlterClause {
     DropIndex(ParsedDropIndexAst),
 }
 
+impl ParsedAlterClause {
+    pub(super) fn added_json_alias(&self) -> Option<&str> {
+        match self {
+            Self::AddColumn(column) if column.data_type == "json" => Some(&column.name),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ParsedAlterTableAst {
     pub table: String,
@@ -287,10 +296,44 @@ impl ParsedAlterTableAst {
     }
 
     pub(crate) fn recreates_column(&self) -> bool {
-        self.clauses.iter().any(|clause| {
-            matches!(clause, ParsedAlterClause::DropColumn(dropped) if self.adds_column(&dropped.name))
+        self.recreated_column().is_some()
+    }
+
+    fn recreated_column(&self) -> Option<&str> {
+        self.clauses.iter().find_map(|clause| match clause {
+            ParsedAlterClause::DropColumn(dropped) if self.adds_column(&dropped.name) => {
+                Some(dropped.name.as_str())
+            }
+            _ => None,
         })
     }
+
+    pub(super) fn validate_column_reset_scope(&self) -> Result<(), String> {
+        let Some(name) = self.recreated_column() else {
+            return Ok(());
+        };
+        let only_column_changes = self.clauses.iter().all(|clause| {
+            matches!(
+                clause,
+                ParsedAlterClause::AddColumn(_)
+                    | ParsedAlterClause::DropColumn(_)
+                    | ParsedAlterClause::ModifyColumn(_)
+                    | ParsedAlterClause::ChangeColumn { .. }
+            )
+        });
+        if only_column_changes {
+            return Ok(());
+        }
+        Err(format!(
+            "DROP COLUMN `{name}` re-adds the same column in one ALTER"
+        ))
+    }
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+pub(super) struct ColumnResetObservation {
+    pub table: String,
+    pub json_alias_columns: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

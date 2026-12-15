@@ -1,13 +1,14 @@
 use super::super::ddl_replay_journal::DdlFamily;
 use super::model::{
-    DdlObjectKind, DdlOperation, DdlSemanticEvidence, ParsedAddColumnAst, ParsedAlterClause,
-    ParsedAlterTableAst, ParsedColumnDefault, ParsedCreateTableAst, ParsedIndexAst,
-    ParsedIndexKeyPart, SemanticSchemaSnapshot,
+    ColumnResetObservation, DdlObjectKind, DdlOperation, DdlSemanticEvidence, ParsedAddColumnAst,
+    ParsedAlterClause, ParsedAlterTableAst, ParsedColumnDefault, ParsedCreateTableAst,
+    ParsedIndexAst, ParsedIndexKeyPart, SemanticSchemaSnapshot,
 };
 use serde_json::json;
 
 mod alter_guards;
-pub(super) use alter_guards::effective_alter_clauses;
+use alter_guards::AlterReplayPlan;
+pub(super) use alter_guards::plan_alter_replay;
 
 pub fn build_fenced_create_table_evidence(
     operation: &DdlOperation,
@@ -183,8 +184,8 @@ pub fn build_semantic_evidence(
     source: &SemanticSchemaSnapshot,
 ) -> Result<DdlSemanticEvidence, String> {
     if let Some(ast) = &operation.alter_table_ast {
-        let effective = effective_alter_clauses(target, ast)?;
-        return build_alter_evidence(operation, target, ast, &effective);
+        let plan = plan_alter_replay(target, ast)?;
+        return build_alter_evidence(operation, target, ast, &plan);
     }
     Ok(DdlSemanticEvidence {
         transformation_version: String::new(),
@@ -199,19 +200,45 @@ pub(super) fn build_alter_evidence(
     operation: &DdlOperation,
     target: &SemanticSchemaSnapshot,
     ast: &ParsedAlterTableAst,
-    effective: &[usize],
+    plan: &AlterReplayPlan,
 ) -> Result<DdlSemanticEvidence, String> {
     let mut expected = target.clone();
-    for &index in effective {
+    for &index in &plan.effective {
         apply_alter_clause(&mut expected, ast, &ast.clauses[index])?;
+    }
+    let mut canonical_ast = canonical_ast_with_target(operation, target, &plan.effective)?;
+    if ast.recreates_column() {
+        canonical_ast = record_column_reset_observation(&canonical_ast, ast, plan)?;
     }
     Ok(DdlSemanticEvidence {
         transformation_version: String::new(),
         generated_sql: None,
-        canonical_ast: canonical_ast_with_target(operation, target, effective)?,
+        canonical_ast,
         pre_state: canonical_pre_state(operation, target)?,
         expected_post_state: canonical_alter_structure_state(&expected, ast)?,
     })
+}
+
+fn record_column_reset_observation(
+    canonical_ast: &str,
+    ast: &ParsedAlterTableAst,
+    plan: &AlterReplayPlan,
+) -> Result<String, String> {
+    let json_alias_columns = plan
+        .effective
+        .iter()
+        .chain(&plan.converged_additions)
+        .filter_map(|&index| ast.clauses[index].added_json_alias())
+        .map(str::to_owned)
+        .collect();
+    let observation = ColumnResetObservation {
+        table: ast.table.clone(),
+        json_alias_columns,
+    };
+    let mut evidence: serde_json::Value = serde_json::from_str(canonical_ast)
+        .map_err(|error| format!("ALTER evidence JSON: {error}"))?;
+    evidence["column_reset_observation"] = json!(observation);
+    serde_json::to_string(&evidence).map_err(|error| format!("ALTER evidence JSON: {error}"))
 }
 
 pub(super) fn build_plain_drop_evidence(
@@ -394,7 +421,7 @@ fn canonical_trigger_state(
             .find(|item| item.name == name),
     )
 }
-fn canonical_table_structure_state(
+pub(super) fn canonical_table_structure_state(
     snapshot: &SemanticSchemaSnapshot,
     table_name: &str,
 ) -> Result<String, String> {
@@ -1546,18 +1573,17 @@ fn validate_generated_references(
     Ok(())
 }
 
-pub(crate) fn validate_json_alias_checks(
-    columns: &[&ParsedAddColumnAst],
+pub(super) fn validate_json_alias_checks(
+    columns: &[&str],
     checks: &[(String, String, bool)],
 ) -> Result<(), String> {
-    for column in columns {
-        let valid = checks.iter().any(|(_, clause, enforced)| {
-            *enforced && json_valid_check_matches(clause, &column.name)
-        });
+    for &column in columns {
+        let valid = checks
+            .iter()
+            .any(|(_, clause, enforced)| *enforced && json_valid_check_matches(clause, column));
         if !valid {
             return Err(format!(
-                "JSON alias `{}` lacks its enforced JSON_VALID CHECK",
-                column.name
+                "JSON alias `{column}` lacks its enforced JSON_VALID CHECK"
             ));
         }
     }
@@ -2165,24 +2191,11 @@ mod json_alias_check_tests {
         ] {
             assert!(!json_valid_check_matches(clause, "source_layout"));
         }
-        let column = ParsedAddColumnAst {
-            name: "source_layout".into(),
-            if_not_exists: true,
-            column_type: "json".into(),
-            data_type: "json".into(),
-            nullable: true,
-            default_value: None,
-            comment: String::new(),
-            after: None,
-            first: false,
-            character_set: Some("utf8mb4".into()),
-            collation: Some("utf8mb4_bin".into()),
-            generated: None,
-        };
-        assert!(validate_json_alias_checks(&[&column], &[]).is_err());
+        let columns = ["source_layout"];
+        assert!(validate_json_alias_checks(&columns, &[]).is_err());
         assert!(
             validate_json_alias_checks(
-                &[&column],
+                &columns,
                 &[(
                     "source_layout".into(),
                     "JSON_VALID(source_layout)".into(),
@@ -2193,7 +2206,7 @@ mod json_alias_check_tests {
         );
         assert!(
             validate_json_alias_checks(
-                &[&column],
+                &columns,
                 &[(
                     "releases_pages_chk_1".into(),
                     "JSON_VALID(source_layout)".into(),

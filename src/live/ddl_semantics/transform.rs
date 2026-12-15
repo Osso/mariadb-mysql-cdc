@@ -139,6 +139,7 @@ pub fn transform_production_alter_table_with_mode(
     if !supports_parsed_production_alter(&ast) {
         return Err("unsupported production ALTER TABLE shape".to_string());
     }
+    ast.validate_column_reset_scope()?;
     if ast.recreates_column() {
         return Err("DROP and re-add COLUMN requires target semantic state".into());
     }
@@ -195,8 +196,8 @@ pub(crate) fn transform_production_alter_table_with_target_mode(
     mode: SourceSqlMode,
 ) -> Result<DdlTransformation, String> {
     let ast = parse_production_alter_table_ast_with_mode(source_sql, mode)?;
-    let effective = super::canonical::effective_alter_clauses(target, &ast)?;
-    transform_effective_alter(source_sql, target, &ast, &effective)
+    let plan = super::canonical::plan_alter_replay(target, &ast)?;
+    transform_effective_alter(source_sql, target, &ast, &plan.effective)
 }
 
 pub(super) fn transform_effective_alter(

@@ -1004,19 +1004,12 @@ fn drop_and_readd_with_present_guarded_add_leaves_column_absent() {
 #[ignore = "starts locally available MariaDB 11.8.8 and MySQL 8.4.11 containers; images are never pulled"]
 fn reset_replays_shared_pre_statement_guards() {
     let fixture = NativeDdlFixture::start("reset-guards", "--binlog-legacy-event-pos=ON");
-    for db in [&fixture.source, &fixture.target] {
-        db.sql(
-            "root",
-            ROOT_PASSWORD,
-            "SET SESSION sql_log_bin=0; ALTER TABLE zero_ddl_fixture.source_seed ADD UNIQUE KEY ux (id);",
-        );
-    }
     fixture.source.sql(
         "root",
         ROOT_PASSWORD,
         "USE zero_ddl_fixture;
-         ALTER TABLE source_seed DROP COLUMN value_text, ADD COLUMN value_text VARCHAR(32) NULL,
-            DROP INDEX ux, ADD UNIQUE KEY IF NOT EXISTS UX (id);
+         ALTER TABLE source_seed DROP COLUMN IF EXISTS value_text, DROP COLUMN IF EXISTS VALUE_TEXT,
+            ADD COLUMN value_text VARCHAR(32) NULL;
          ALTER TABLE source_seed ADD COLUMN IF NOT EXISTS c VARCHAR(16) NULL, DROP COLUMN IF EXISTS C;
          ALTER TABLE source_seed DROP COLUMN IF EXISTS d, ADD COLUMN IF NOT EXISTS d VARCHAR(16) NULL,
             ADD COLUMN IF NOT EXISTS D VARCHAR(32) NULL;
@@ -1029,13 +1022,11 @@ fn reset_replays_shared_pre_statement_guards() {
             ROOT_PASSWORD,
             "SELECT COLUMN_NAME, COLUMN_TYPE FROM information_schema.columns
              WHERE TABLE_SCHEMA='zero_ddl_fixture' AND TABLE_NAME='source_seed' AND COLUMN_NAME <> 'id'
-             ORDER BY ORDINAL_POSITION;
-             SELECT INDEX_NAME FROM information_schema.statistics
-             WHERE TABLE_SCHEMA='zero_ddl_fixture' AND TABLE_NAME='source_seed' ORDER BY INDEX_NAME;",
+             ORDER BY ORDINAL_POSITION;",
         );
         assert_eq!(
             state.trim(),
-            "value_text\tvarchar(32)\nc\tvarchar(16)\nd\tvarchar(16)\nPRIMARY"
+            "value_text\tvarchar(32)\nc\tvarchar(16)\nd\tvarchar(16)"
         );
     }
     let journal = fixture.target.sql(
@@ -1047,10 +1038,50 @@ fn reset_replays_shared_pre_statement_guards() {
     assert_eq!(
         journal.trim(),
         concat!(
-            "checkpointed\tALTER TABLE `source_seed` DROP COLUMN `value_text`, ADD COLUMN `value_text` VARCHAR(32) NULL DEFAULT NULL, DROP INDEX `ux`\n",
+            "checkpointed\tALTER TABLE `source_seed` DROP COLUMN `value_text`, ADD COLUMN `value_text` VARCHAR(32) NULL DEFAULT NULL\n",
             "checkpointed\tALTER TABLE `source_seed` ADD COLUMN `c` VARCHAR(16) NULL DEFAULT NULL\n",
             "checkpointed\tALTER TABLE `source_seed` ADD COLUMN `d` VARCHAR(16) NULL DEFAULT NULL",
         )
+    );
+}
+
+#[test]
+#[ignore = "starts locally available MariaDB 11.8.8 and MySQL 8.4.11 containers; images are never pulled"]
+fn reset_verifies_without_the_skipped_guarded_json_alias() {
+    let fixture = NativeDdlFixture::start("reset-skip-json", "--binlog-legacy-event-pos=ON");
+    for db in [&fixture.source, &fixture.target] {
+        db.sql(
+            "root", ROOT_PASSWORD,
+            "SET SESSION sql_log_bin=0; CREATE TABLE zero_ddl_fixture.t (id INT PRIMARY KEY, d INT, c INT) ENGINE=InnoDB;",
+        );
+    }
+    fixture.source.sql(
+        "root", ROOT_PASSWORD,
+        "USE zero_ddl_fixture;
+         ALTER TABLE t ADD COLUMN c VARCHAR(16) NULL, ADD COLUMN IF NOT EXISTS c JSON DEFAULT NULL, DROP COLUMN IF EXISTS c;
+         INSERT INTO later_rows VALUES (105, 'after skipping the guarded JSON add');",
+    );
+    wait_for_later_row(&fixture, 105);
+    for db in [&fixture.source, &fixture.target] {
+        let state = db.sql(
+            "root", ROOT_PASSWORD,
+            "SELECT COLUMN_NAME, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH FROM information_schema.columns
+             WHERE TABLE_SCHEMA='zero_ddl_fixture' AND TABLE_NAME='t' ORDER BY ORDINAL_POSITION;
+             SELECT COUNT(*) FROM information_schema.TABLE_CONSTRAINTS
+             WHERE TABLE_SCHEMA='zero_ddl_fixture' AND TABLE_NAME='t' AND CONSTRAINT_TYPE='CHECK';",
+        );
+        assert_eq!(
+            state.trim(),
+            "id\tint\tNULL\nd\tint\tNULL\nc\tvarchar\t16\n0"
+        );
+    }
+    let journal = fixture.target.sql(
+        "root", ROOT_PASSWORD,
+        "SELECT status, generated_sql FROM cdc.ddl_replay_journal WHERE raw_sql LIKE 'ALTER TABLE t %';",
+    );
+    assert_eq!(
+        journal.trim(),
+        "checkpointed\tALTER TABLE `t` DROP COLUMN `c`, ADD COLUMN `c` VARCHAR(16) NULL DEFAULT NULL"
     );
 }
 

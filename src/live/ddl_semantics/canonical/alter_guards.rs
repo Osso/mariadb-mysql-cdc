@@ -85,12 +85,18 @@ fn repeats_addition(previous: &ParsedAlterClause, current: &ParsedAlterClause) -
     }
 }
 
+pub(in super::super) struct AlterReplayPlan {
+    pub effective: Vec<usize>,
+    pub converged_additions: Vec<usize>,
+}
+
 /// Resolve guards before applying any clauses. MariaDB also skips a guarded repeat
 /// of an earlier retained ADD or DROP for the same object (and type for keys).
-pub(in super::super) fn effective_alter_clauses(
+pub(in super::super) fn plan_alter_replay(
     target: &SemanticSchemaSnapshot,
     ast: &ParsedAlterTableAst,
-) -> Result<Vec<usize>, String> {
+) -> Result<AlterReplayPlan, String> {
+    ast.validate_column_reset_scope()?;
     let dropped = ast
         .clauses
         .iter()
@@ -121,8 +127,12 @@ pub(in super::super) fn effective_alter_clauses(
         .into_iter()
         .map(|(_, position)| position)
         .collect::<Vec<_>>();
-    validate_independent_guards(target, ast, &selection.independent_guards, &effective)?;
-    Ok(effective)
+    let converged_additions =
+        validate_independent_guards(target, ast, &selection.independent_guards, &effective)?;
+    Ok(AlterReplayPlan {
+        effective,
+        converged_additions,
+    })
 }
 
 #[derive(Default)]
@@ -194,10 +204,10 @@ fn validate_independent_guards(
     ast: &ParsedAlterTableAst,
     guards: &HashMap<AlterObject, (usize, bool)>,
     effective: &[usize],
-) -> Result<(), String> {
+) -> Result<Vec<usize>, String> {
     let present = guards.values().filter(|(_, exists)| *exists).count();
     if present == 0 {
-        return Ok(());
+        return Ok(Vec::new());
     }
     if present != guards.len() {
         return Err(format!(
@@ -215,13 +225,13 @@ fn validate_independent_guards(
         .map(|&(position, _)| position)
         .collect::<Vec<_>>();
     positions.sort_unstable();
-    for position in positions {
+    for &position in &positions {
         validate_converged_addition(&mut final_state, ast, &ast.clauses[position])?;
     }
     if final_state != *target {
         return Err("guarded ALTER additions exist but final state is partial".into());
     }
-    Ok(())
+    Ok(positions)
 }
 
 fn validate_converged_drops(ast: &ParsedAlterTableAst, effective: &[usize]) -> Result<(), String> {
