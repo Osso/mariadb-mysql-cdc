@@ -43,42 +43,96 @@ fn guarded_drop_with_remaining_column_and_present_add_blocks() {
 }
 
 #[test]
-fn guarded_drop_and_readd_of_same_column_blocks() {
-    let sql = "ALTER TABLE home_feed_hot_takes DROP COLUMN IF EXISTS text_flag, ADD COLUMN IF NOT EXISTS text_flag VARCHAR(16) NULL";
+fn drop_and_readd_emits_sql_even_with_converged_schema() {
     let target = hot_takes_with(&["text_flag"]);
+    for (drop_guard, add_guard, drop_name) in [
+        ("", "", "text_flag"),
+        ("IF EXISTS ", "IF NOT EXISTS ", "text_flag"),
+        ("IF EXISTS ", "", "text_flag"),
+        ("", "IF NOT EXISTS ", "text_flag"),
+        ("", "IF NOT EXISTS ", "TEXT_FLAG"),
+    ] {
+        let sql = format!(
+            "ALTER TABLE home_feed_hot_takes DROP COLUMN {drop_guard}{drop_name}, ADD COLUMN {add_guard}text_flag VARCHAR(16) NULL"
+        );
+        let evidence = assert_drop_and_readd_sql(
+            &sql,
+            &target,
+            &target,
+            "ALTER TABLE `home_feed_hot_takes` DROP COLUMN `text_flag`, ADD COLUMN `text_flag` VARCHAR(16) NULL",
+        );
+        assert_eq!(evidence.pre_state, evidence.expected_post_state, "{sql}");
+    }
+}
 
-    let error = transform_production_alter_table_with_target(sql, &target)
-        .expect_err("drop and re-add resets values even when the schema is unchanged");
-
-    assert!(error.contains("re-adds the same column"), "{error}");
-    let operation = parse_ddl_operation(sql).unwrap();
-    let evidence_error = build_semantic_evidence(&operation, &target, &target).unwrap_err();
-    assert!(
-        evidence_error.contains("re-adds the same column"),
-        "{evidence_error}"
+#[test]
+fn drop_and_readd_keeps_source_order_and_add_spelling() {
+    let sql = "ALTER TABLE home_feed_hot_takes DROP COLUMN IF EXISTS TEXT_FLAG, ADD COLUMN note VARCHAR(16) NULL, ADD COLUMN IF NOT EXISTS Text_Flag VARCHAR(16) NULL";
+    assert_drop_and_readd_sql(
+        sql,
+        &hot_takes_with(&["text_flag"]),
+        &hot_takes_with(&["note", "Text_Flag"]),
+        "ALTER TABLE `home_feed_hot_takes` DROP COLUMN `text_flag`, ADD COLUMN `note` VARCHAR(16) NULL, ADD COLUMN `Text_Flag` VARCHAR(16) NULL",
     );
 }
 
-/// MariaDB resets the re-added column; a matching final schema would otherwise suppress target DDL
-/// and checkpoint past the event with the old values still on MySQL.
 #[test]
-fn unguarded_drop_and_readd_of_same_column_blocks() {
-    for sql in [
-        "ALTER TABLE home_feed_hot_takes DROP COLUMN text_flag, ADD COLUMN text_flag VARCHAR(16) NULL",
-        "ALTER TABLE home_feed_hot_takes DROP COLUMN text_flag, ADD COLUMN TEXT_FLAG VARCHAR(16) NULL, ALGORITHM=COPY, LOCK=SHARED",
-    ] {
-        let target = hot_takes_with(&["text_flag"]);
+fn drop_and_readd_omits_an_unrelated_converged_guarded_add() {
+    let sql = "ALTER TABLE home_feed_hot_takes DROP COLUMN IF EXISTS text_flag, ADD COLUMN IF NOT EXISTS note VARCHAR(16) NULL, ADD COLUMN IF NOT EXISTS text_flag VARCHAR(16) NULL";
+    let target = hot_takes_with(&["note", "text_flag"]);
+    let evidence = assert_drop_and_readd_sql(
+        sql,
+        &target,
+        &target,
+        "ALTER TABLE `home_feed_hot_takes` DROP COLUMN `text_flag`, ADD COLUMN `text_flag` VARCHAR(16) NULL",
+    );
+    assert_eq!(evidence.pre_state, evidence.expected_post_state);
+}
 
-        let error = transform_production_alter_table_with_target(sql, &target)
-            .expect_err("unguarded drop and re-add must not emit or suppress target DDL");
-        assert!(error.contains("re-adds the same column"), "{sql}: {error}");
-        let operation = parse_ddl_operation(sql).unwrap();
-        let evidence_error = build_semantic_evidence(&operation, &target, &target).unwrap_err();
-        assert!(
-            evidence_error.contains("re-adds the same column"),
-            "{sql}: {evidence_error}"
-        );
-    }
+#[test]
+fn drop_and_readd_with_absent_guarded_drop_emits_only_add() {
+    let sql = "ALTER TABLE home_feed_hot_takes DROP COLUMN IF EXISTS TEXT_FLAG, ADD COLUMN IF NOT EXISTS text_flag VARCHAR(16) NULL";
+    let evidence = assert_drop_and_readd_sql(
+        sql,
+        &hot_takes_with(&[]),
+        &hot_takes_with(&["text_flag"]),
+        "ALTER TABLE `home_feed_hot_takes` ADD COLUMN `text_flag` VARCHAR(16) NULL",
+    );
+    assert_ne!(evidence.pre_state, evidence.expected_post_state);
+}
+
+#[test]
+fn drop_and_readd_with_absent_unguarded_drop_fails() {
+    let sql = "ALTER TABLE home_feed_hot_takes DROP COLUMN text_flag, ADD COLUMN text_flag VARCHAR(16) NULL";
+    let target = hot_takes_with(&[]);
+    let error = transform_production_alter_table_with_target(sql, &target).unwrap_err();
+    assert!(error.contains("lacks `text_flag`"), "{error}");
+    let operation = parse_ddl_operation(sql).unwrap();
+    let error = build_semantic_evidence(&operation, &target, &target).unwrap_err();
+    assert!(error.contains("lacks `text_flag`"), "{error}");
+}
+
+fn assert_drop_and_readd_sql(
+    sql: &str,
+    target: &SemanticSchemaSnapshot,
+    expected: &SemanticSchemaSnapshot,
+    expected_sql: &str,
+) -> DdlSemanticEvidence {
+    assert!(supports_production_alter_table(sql), "{sql}");
+    let transformation = transform_production_alter_table_with_target(sql, target).unwrap();
+    assert_eq!(
+        transformation.target_sql.as_deref(),
+        Some(expected_sql),
+        "{sql}"
+    );
+    let operation = parse_ddl_operation(sql).unwrap();
+    let evidence = build_semantic_evidence(&operation, target, target).unwrap();
+    assert_eq!(
+        evidence.expected_post_state,
+        super::super::canonical::observe_operation_state(expected, &operation).unwrap(),
+        "{sql}"
+    );
+    evidence
 }
 
 #[test]

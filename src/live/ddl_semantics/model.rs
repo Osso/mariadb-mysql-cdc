@@ -266,6 +266,22 @@ pub struct ParsedAlterTableAst {
     pub lock: Option<ParsedAlterLock>,
 }
 
+impl ParsedAlterTableAst {
+    pub(super) fn readds_dropped_column(&self, drop_index: usize) -> bool {
+        let ParsedAlterClause::DropColumn(dropped) = &self.clauses[drop_index] else {
+            return false;
+        };
+        self.clauses[drop_index + 1..].iter().any(|clause| {
+            matches!(clause, ParsedAlterClause::AddColumn(added)
+                if added.name.eq_ignore_ascii_case(&dropped.name))
+        })
+    }
+
+    pub(crate) fn recreates_column(&self) -> bool {
+        (0..self.clauses.len()).any(|index| self.readds_dropped_column(index))
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DdlOperation {
     pub family: DdlFamily,

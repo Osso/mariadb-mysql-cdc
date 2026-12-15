@@ -842,7 +842,7 @@ fn source_only_ctas_drop_replays_fresh_and_from_pending() {
          DROP TABLE backup_fresh; \
          INSERT INTO later_rows VALUES (101, 'after fresh drop');",
     );
-    wait_for_drop_replay(&fixture, 101);
+    wait_for_later_row(&fixture, 101);
     assert_checkpointed_source_only_drop(target, "backup_fresh");
 
     source.sql("root", ROOT_PASSWORD, "FLUSH BINARY LOGS;");
@@ -859,7 +859,7 @@ fn source_only_ctas_drop_replays_fresh_and_from_pending() {
         native_drop_status(target, "backup_pending"),
         "translation_pending\t1\t1"
     );
-    wait_for_drop_replay(&fixture, 102);
+    wait_for_later_row(&fixture, 102);
     assert_checkpointed_source_only_drop(target, "backup_pending");
     assert_eq!(
         target
@@ -901,7 +901,49 @@ fn insert_native_pending_drop(fixture: &NativeDdlFixture, file: &str) {
     );
 }
 
-fn wait_for_drop_replay(fixture: &NativeDdlFixture, id: u64) {
+#[test]
+#[ignore = "starts locally available MariaDB 11.8.8 and MySQL 8.4.11 containers; images are never pulled"]
+fn drop_and_readd_resets_existing_values_with_equal_schema() {
+    let fixture = NativeDdlFixture::start("drop-readd", "--binlog-legacy-event-pos=ON");
+    let source = &fixture.source;
+    let target = &fixture.target;
+    let row = "SELECT id, value_text FROM zero_ddl_fixture.source_seed WHERE id=1;";
+    target.sql(
+        "root",
+        ROOT_PASSWORD,
+        "INSERT INTO zero_ddl_fixture.source_seed VALUES (1, 'copied');",
+    );
+    for database in [source, target] {
+        assert_eq!(database.sql("root", ROOT_PASSWORD, row).trim(), "1\tcopied");
+    }
+
+    source.sql(
+        "root",
+        ROOT_PASSWORD,
+        "USE zero_ddl_fixture; \
+         ALTER TABLE source_seed DROP COLUMN IF EXISTS VALUE_TEXT, ADD COLUMN IF NOT EXISTS value_text VARCHAR(32) NULL; \
+         INSERT INTO later_rows VALUES (103, 'after column reset');",
+    );
+    wait_for_later_row(&fixture, 103);
+    for database in [source, target] {
+        assert_eq!(database.sql("root", ROOT_PASSWORD, row).trim(), "1\tNULL");
+    }
+    let journal = target.sql(
+        "root",
+        ROOT_PASSWORD,
+        "SELECT status, BINARY pre_state = BINARY expected_post_state, generated_sql \
+         FROM cdc.ddl_replay_journal WHERE raw_sql LIKE 'ALTER TABLE source_seed %';",
+    );
+    assert_eq!(
+        journal.trim(),
+        concat!(
+            "checkpointed\t1\tALTER TABLE `source_seed` DROP COLUMN `value_text`, ",
+            "ADD COLUMN `value_text` VARCHAR(32) NULL",
+        )
+    );
+}
+
+fn wait_for_later_row(fixture: &NativeDdlFixture, id: u64) {
     let mut child = run_stream(
         fixture.source_port,
         fixture.target_port,
@@ -919,7 +961,7 @@ fn wait_for_drop_replay(fixture: &NativeDdlFixture, id: u64) {
             .trim()
             .is_empty()
         {
-            stop_running_stream(child, Duration::from_millis(100), "after source-only DROP");
+            stop_running_stream(child, Duration::from_millis(100), "after later row replay");
             return;
         }
         if child.try_wait().expect("poll CDC process").is_some() {
@@ -927,7 +969,7 @@ fn wait_for_drop_replay(fixture: &NativeDdlFixture, id: u64) {
         }
         thread::sleep(Duration::from_millis(100));
     }
-    let output = stop_running_stream(child, Duration::ZERO, "source-only DROP did not replay");
+    let output = stop_running_stream(child, Duration::ZERO, "later row did not replay");
     panic!(
         "missing later row {id}; stdout: {}; stderr: {}",
         String::from_utf8_lossy(&output.stdout),

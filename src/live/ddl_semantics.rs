@@ -801,6 +801,7 @@ impl LiveDdlSemanticInventory {
                 matches!(clause, model::ParsedAlterClause::AlterColumnDefault { .. })
             });
             if alters_default
+                || ast.recreates_column()
                 || ast.clauses.iter().any(|clause| {
                     matches!(
                         clause,

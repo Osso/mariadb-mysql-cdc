@@ -947,27 +947,14 @@ fn translated_alter_table_post_state(
     canonical_alter_structure_state(&expected, ast)
 }
 
-/// Dropping and re-adding one column resets its values even when the final schema is unchanged.
-fn reject_drop_and_readd(ast: &ParsedAlterTableAst) -> Result<(), String> {
-    let readded = ast.clauses.iter().find_map(|clause| {
-        let ParsedAlterClause::DropColumn(dropped) = clause else {
-            return None;
-        };
-        ast.clauses.iter().find_map(|other| match other {
-            ParsedAlterClause::AddColumn(added)
-                if added.name.eq_ignore_ascii_case(&dropped.name) =>
-            {
-                Some(dropped.name.clone())
-            }
-            _ => None,
-        })
-    });
-    match readded {
-        Some(name) => Err(format!(
-            "DROP COLUMN `{name}` re-adds the same column in one ALTER"
-        )),
-        None => Ok(()),
-    }
+fn is_readded_column(ast: &ParsedAlterTableAst, add_index: usize) -> bool {
+    let ParsedAlterClause::AddColumn(added) = &ast.clauses[add_index] else {
+        return false;
+    };
+    ast.clauses[..add_index].iter().any(|clause| {
+        matches!(clause, ParsedAlterClause::DropColumn(dropped)
+            if dropped.name.eq_ignore_ascii_case(&added.name))
+    })
 }
 
 /// MySQL 8 has no `IF NOT EXISTS` for ADD COLUMN/INDEX, so guarded clauses execute unguarded
@@ -977,43 +964,19 @@ pub(super) fn validate_guarded_clause_pre_state(
     target: &SemanticSchemaSnapshot,
     ast: &ParsedAlterTableAst,
 ) -> Result<(), String> {
-    reject_drop_and_readd(ast)?;
+    // Re-added columns use the state after their DROP, not the original target inventory.
+    let guarded_additions = ast
+        .clauses
+        .iter()
+        .enumerate()
+        .filter_map(|(index, clause)| {
+            (is_guarded_addition(clause) && !is_readded_column(ast, index)).then_some(clause)
+        });
     let mut guarded = 0;
     let mut present = 0;
-    for clause in &ast.clauses {
-        match clause {
-            ParsedAlterClause::AddColumn(column) if column.if_not_exists => {
-                guarded += 1;
-                let table = find_table(target, &ast.table)
-                    .ok_or_else(|| format!("ALTER TABLE target `{}` is missing", ast.table))?;
-                if table.columns.iter().any(|item| item.name == column.name) {
-                    present += 1;
-                }
-            }
-            ParsedAlterClause::AddKey {
-                index,
-                if_not_exists: true,
-            } => {
-                guarded += 1;
-                if table_indexes(target, &ast.table)
-                    .iter()
-                    .any(|item| item.name == index.name)
-                {
-                    present += 1;
-                }
-            }
-            ParsedAlterClause::AddCheck {
-                constraint,
-                if_not_exists: true,
-            } => {
-                guarded += 1;
-                let checks = affected_checks(target, &ast.table)?;
-                if checks.iter().any(|(name, _, _)| name == &constraint.name) {
-                    present += 1;
-                }
-            }
-            _ => {}
-        }
+    for clause in guarded_additions.clone() {
+        guarded += 1;
+        present += usize::from(guarded_addition_exists(target, &ast.table, clause)?);
     }
     if guarded > 0
         && present == guarded
@@ -1026,8 +989,9 @@ pub(super) fn validate_guarded_clause_pre_state(
     }
     if guarded > 0
         && present == guarded
-        && ast.clauses.iter().any(|clause| {
+        && ast.clauses.iter().enumerate().any(|(index, clause)| {
             matches!(clause, ParsedAlterClause::DropColumn(column) if column.if_exists
+            && !ast.readds_dropped_column(index)
             && find_table(target, &ast.table).is_some_and(|table| table
                 .columns
                 .iter()
@@ -1041,11 +1005,7 @@ pub(super) fn validate_guarded_clause_pre_state(
             validate_guarded_instant_add_positions(target, ast)?;
         }
         let mut final_state = target.clone();
-        for clause in ast
-            .clauses
-            .iter()
-            .filter(|clause| is_guarded_addition(clause))
-        {
+        for clause in guarded_additions {
             apply_alter_clause(&mut final_state, ast, clause)?;
         }
         if final_state != *target {
@@ -1095,6 +1055,33 @@ fn validate_guarded_instant_add_positions(
         }
     }
     Ok(())
+}
+
+pub(super) fn guarded_addition_exists(
+    target: &SemanticSchemaSnapshot,
+    table: &str,
+    clause: &ParsedAlterClause,
+) -> Result<bool, String> {
+    Ok(match clause {
+        ParsedAlterClause::AddColumn(column) if column.if_not_exists => find_table(target, table)
+            .ok_or_else(|| format!("ALTER TABLE target `{table}` is missing"))?
+            .columns
+            .iter()
+            .any(|item| item.name == column.name),
+        ParsedAlterClause::AddKey {
+            index,
+            if_not_exists: true,
+        } => table_indexes(target, table)
+            .iter()
+            .any(|item| item.name == index.name),
+        ParsedAlterClause::AddCheck {
+            constraint,
+            if_not_exists: true,
+        } => affected_checks(target, table)?
+            .iter()
+            .any(|(name, _, _)| name == &constraint.name),
+        _ => false,
+    })
 }
 
 fn is_guarded_addition(clause: &ParsedAlterClause) -> bool {

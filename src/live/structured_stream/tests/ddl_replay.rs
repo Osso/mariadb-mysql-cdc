@@ -1131,6 +1131,13 @@ fn escaped_default_stays_pending_without_target_or_checkpoint_execution() {
     );
 }
 
+#[test]
+fn drop_and_readd_with_unsupported_type_stays_translation_pending() {
+    assert_translation_pending_without_execution(
+        "ALTER TABLE home_feed_hot_takes DROP COLUMN IF EXISTS text_flag, ADD COLUMN IF NOT EXISTS text_flag GEOMETRY NULL",
+    );
+}
+
 fn assert_translation_pending_without_execution(sql: &str) {
     assert_translation_pending_without_execution_with_error(sql, Some("translator unavailable"));
 }

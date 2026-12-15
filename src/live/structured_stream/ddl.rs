@@ -287,9 +287,11 @@ where
         event,
     } = input;
     let mode = source_sql_mode(event)?;
-    let create_table_requires_evidence_sql =
-        super::super::ddl_semantics::parse_ddl_operation_with_mode(&ddl_event.raw_sql, mode)
-            .is_ok_and(|operation| operation.create_table_ast.is_some());
+    let operation =
+        super::super::ddl_semantics::parse_ddl_operation_with_mode(&ddl_event.raw_sql, mode).ok();
+    let create_table_requires_evidence_sql = operation
+        .as_ref()
+        .is_some_and(|operation| operation.create_table_ast.is_some());
     let (transformation, mut evidence) = if create_table_requires_evidence_sql {
         let evidence =
             capture_automatic_ddl_evidence(semantic_inventory, journal, ddl_event, event)?;
@@ -323,7 +325,12 @@ where
             capture_automatic_ddl_evidence(semantic_inventory, journal, ddl_event, event)?;
         (transformation, evidence)
     };
-    let transformation = suppress_target_sql_for_converged_state(transformation, &evidence);
+    // A recreated column loses its old values even if the schema does not change.
+    let recreates_column = operation
+        .and_then(|operation| operation.alter_table_ast)
+        .is_some_and(|ast| ast.recreates_column());
+    let transformation =
+        suppress_target_sql_for_converged_state(transformation, &evidence, recreates_column);
     evidence.transformation_version = transformation.version.to_string();
     evidence.generated_sql = transformation.target_sql.clone();
     journal
@@ -363,8 +370,9 @@ where
 fn suppress_target_sql_for_converged_state(
     mut transformation: DdlTransformation,
     evidence: &DdlSemanticEvidence,
+    recreates_column: bool,
 ) -> DdlTransformation {
-    if evidence.pre_state == evidence.expected_post_state {
+    if evidence.pre_state == evidence.expected_post_state && !recreates_column {
         transformation.target_sql = None;
     }
     if evidence.transformation_version == SOURCE_ONLY_CTAS_DROP_VERSION {
