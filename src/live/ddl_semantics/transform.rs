@@ -95,13 +95,15 @@ fn supports_existing_production_alter(ast: &ParsedAlterTableAst) -> bool {
             | ParsedAlterClause::AlterColumnDefault { .. }
             | ParsedAlterClause::RenameColumn { .. } => true,
             ParsedAlterClause::DropColumn(column) => {
-                !column.if_exists || is_guarded_column_drop_add(ast)
+                !column.if_exists
+                    || is_guarded_column_drop_add(ast)
+                    || ast.adds_column(&column.name)
             }
             ParsedAlterClause::DropIndex(_) => true,
         })
 }
 
-// Mixed with renames or unguarded clauses, a guarded DROP can hide value changes behind an equal schema.
+// Other guarded drops are supported only with guarded drops and adds.
 fn is_guarded_column_drop_add(ast: &ParsedAlterTableAst) -> bool {
     ast.algorithm.is_none()
         && ast.lock.is_none()
@@ -136,6 +138,9 @@ pub fn transform_production_alter_table_with_mode(
     let ast = parse_production_alter_table_ast_with_mode(source_sql, mode)?;
     if !supports_parsed_production_alter(&ast) {
         return Err("unsupported production ALTER TABLE shape".to_string());
+    }
+    if ast.recreates_column() {
+        return Err("DROP and re-add COLUMN requires target semantic state".into());
     }
     if ast
         .clauses
@@ -189,14 +194,25 @@ pub(crate) fn transform_production_alter_table_with_target_mode(
     target: &super::model::SemanticSchemaSnapshot,
     mode: SourceSqlMode,
 ) -> Result<DdlTransformation, String> {
-    let (leading_comment, _) = split_leading_mysql_line_comments(source_sql);
     let ast = parse_production_alter_table_ast_with_mode(source_sql, mode)?;
-    if !supports_parsed_production_alter(&ast) {
+    let plan = super::canonical::plan_alter_replay(target, &ast)?;
+    transform_effective_alter(source_sql, target, &ast, &plan.effective)
+}
+
+pub(super) fn transform_effective_alter(
+    source_sql: &str,
+    target: &super::model::SemanticSchemaSnapshot,
+    ast: &ParsedAlterTableAst,
+    effective: &[usize],
+) -> Result<DdlTransformation, String> {
+    if !supports_parsed_production_alter(ast) {
         return Err("unsupported production ALTER TABLE shape".to_string());
     }
+    let (leading_comment, _) = split_leading_mysql_line_comments(source_sql);
     let rendered_sql = render_alter_table_with_target(
-        &ast,
+        ast,
         target,
+        effective,
         is_approved_llm_audit_turns_alter(source_sql),
     )?;
     Ok(transformed_alter_sql(leading_comment, rendered_sql))
@@ -231,79 +247,18 @@ fn render_production_alter_table(ast: &ParsedAlterTableAst) -> String {
 fn render_alter_table_with_target(
     ast: &ParsedAlterTableAst,
     target: &super::model::SemanticSchemaSnapshot,
+    effective: &[usize],
     approved_copy_shared: bool,
 ) -> Result<String, String> {
-    super::canonical::validate_guarded_clause_pre_state(target, ast)?;
-    let normalized = fold_new_column_defaults(ast, target)?;
+    let normalized = fold_new_column_defaults(ast, target, effective)?;
     let mut state = target.clone();
     let mut clauses = Vec::with_capacity(normalized.clauses.len());
     for clause in &normalized.clauses {
-        if let ParsedAlterClause::DropIndex(index) = clause
-            && index.if_exists
-            && !state
-                .inventory
-                .indexes
-                .iter()
-                .any(|item| item.table == ast.table && item.name == index.name)
-        {
-            continue;
-        }
-        let guarded_drop_target = match clause {
-            ParsedAlterClause::DropColumn(column) if column.if_exists => {
-                match snapshot_column_name(&state, &ast.table, &column.name) {
-                    Some(name) => Some(name),
-                    None => continue,
-                }
-            }
-            _ => None,
-        };
-        let rendered = if let Some(name) = guarded_drop_target {
-            format!("DROP COLUMN {}", quote_identifier(&name))
-        } else {
-            match clause {
-                ParsedAlterClause::AlterColumnDefault { name, default } => {
-                    render_target_column_default(&state, &ast.table, name, default.as_ref())?
-                }
-                ParsedAlterClause::AddColumn(column) if column.generated.is_some() => {
-                    let table = state
-                        .inventory
-                        .tables
-                        .iter()
-                        .find(|table| table.name == ast.table)
-                        .ok_or_else(|| format!("ALTER TABLE target `{}` is missing", ast.table))?;
-                    let bound =
-                        super::canonical::bind_generated_add_column(table, &ast.table, column)?;
-                    render_production_alter_clause(&ParsedAlterClause::AddColumn(bound))
-                }
-                other => render_production_alter_clause(other),
-            }
-        };
+        let rendered = render_target_alter_clause(&state, &ast.table, clause)?;
         super::canonical::apply_alter_clause(&mut state, &normalized, clause)?;
         clauses.push(rendered);
     }
-    if state == *target
-        && ast.clauses.iter().any(|clause| {
-            matches!(
-                clause,
-                ParsedAlterClause::AddColumn(super::model::ParsedAddColumnAst {
-                    if_not_exists: true,
-                    ..
-                }) | ParsedAlterClause::AddKey {
-                    if_not_exists: true,
-                    ..
-                } | ParsedAlterClause::AddCheck {
-                    if_not_exists: true,
-                    ..
-                } | ParsedAlterClause::DropIndex(ParsedDropIndexAst {
-                    if_exists: true,
-                    ..
-                }) | ParsedAlterClause::DropColumn(ParsedDropColumnAst {
-                    if_exists: true,
-                    ..
-                })
-            )
-        })
-    {
+    if clauses.is_empty() {
         return Ok(String::new());
     }
     if approved_copy_shared {
@@ -319,17 +274,49 @@ fn render_alter_table_with_target(
     }
 }
 
+fn render_target_alter_clause(
+    state: &super::model::SemanticSchemaSnapshot,
+    table_name: &str,
+    clause: &ParsedAlterClause,
+) -> Result<String, String> {
+    let rendered = match clause {
+        ParsedAlterClause::DropColumn(column) => {
+            let name = snapshot_column_name(state, table_name, &column.name).ok_or_else(|| {
+                format!("DROP COLUMN target `{table_name}` lacks `{}`", column.name)
+            })?;
+            format!("DROP COLUMN {}", quote_identifier(&name))
+        }
+        ParsedAlterClause::AlterColumnDefault { name, default } => {
+            render_target_column_default(state, table_name, name, default.as_ref())?
+        }
+        ParsedAlterClause::AddColumn(column) if column.generated.is_some() => {
+            let table = state
+                .inventory
+                .tables
+                .iter()
+                .find(|table| table.name == table_name)
+                .ok_or_else(|| format!("ALTER TABLE target `{table_name}` is missing"))?;
+            let bound = super::canonical::bind_generated_add_column(table, table_name, column)?;
+            render_production_alter_clause(&ParsedAlterClause::AddColumn(bound))
+        }
+        other => render_production_alter_clause(other),
+    };
+    Ok(rendered)
+}
+
 // MariaDB resolves these defaults before it backfills newly added columns. Keep
 // that atomic behavior instead of creating a column and then changing its default.
 fn fold_new_column_defaults(
     ast: &ParsedAlterTableAst,
     target: &super::model::SemanticSchemaSnapshot,
+    effective: &[usize],
 ) -> Result<ParsedAlterTableAst, String> {
     let mut state = target.clone();
     let mut normalized = ast.clone();
     normalized.clauses.clear();
     let mut added = std::collections::BTreeMap::new();
-    for clause in &ast.clauses {
+    for &index in effective {
+        let clause = &ast.clauses[index];
         let new_column = match clause {
             ParsedAlterClause::AddColumn(column)
                 if !snapshot_has_column(&state, &ast.table, &column.name) =>

@@ -43,42 +43,205 @@ fn guarded_drop_with_remaining_column_and_present_add_blocks() {
 }
 
 #[test]
-fn guarded_drop_and_readd_of_same_column_blocks() {
-    let sql = "ALTER TABLE home_feed_hot_takes DROP COLUMN IF EXISTS text_flag, ADD COLUMN IF NOT EXISTS text_flag VARCHAR(16) NULL";
+fn drop_and_readd_emits_sql_even_with_converged_schema() {
     let target = hot_takes_with(&["text_flag"]);
+    for drop in ["text_flag", "IF EXISTS text_flag", "TEXT_FLAG"] {
+        let sql = format!(
+            "ALTER TABLE home_feed_hot_takes DROP COLUMN {drop}, ADD COLUMN text_flag VARCHAR(16) NULL"
+        );
+        let evidence = assert_drop_and_readd_sql(
+            &sql,
+            &target,
+            &target,
+            "ALTER TABLE `home_feed_hot_takes` DROP COLUMN `text_flag`, ADD COLUMN `text_flag` VARCHAR(16) NULL DEFAULT NULL",
+        );
+        assert_eq!(evidence.pre_state, evidence.expected_post_state, "{sql}");
+    }
+}
 
-    let error = transform_production_alter_table_with_target(sql, &target)
-        .expect_err("drop and re-add resets values even when the schema is unchanged");
+#[test]
+fn guarded_readd_of_present_column_emits_only_drop() {
+    for drop in ["text_flag", "IF EXISTS TEXT_FLAG"] {
+        let sql = format!(
+            "ALTER TABLE home_feed_hot_takes DROP COLUMN {drop}, ADD COLUMN IF NOT EXISTS Text_Flag VARCHAR(16) NULL"
+        );
+        let evidence = assert_drop_and_readd_sql(
+            &sql,
+            &hot_takes_with(&["text_flag"]),
+            &hot_takes_with(&[]),
+            "ALTER TABLE `home_feed_hot_takes` DROP COLUMN `text_flag`",
+        );
+        assert_ne!(evidence.pre_state, evidence.expected_post_state, "{sql}");
+    }
+}
 
-    assert!(error.contains("re-adds the same column"), "{error}");
-    let operation = parse_ddl_operation(sql).unwrap();
-    let evidence_error = build_semantic_evidence(&operation, &target, &target).unwrap_err();
-    assert!(
-        evidence_error.contains("re-adds the same column"),
-        "{evidence_error}"
+#[test]
+fn drop_and_readd_keeps_source_order_and_add_spelling() {
+    let sql = "ALTER TABLE home_feed_hot_takes DROP COLUMN IF EXISTS TEXT_FLAG, ADD COLUMN note VARCHAR(16) NULL, ADD COLUMN Text_Flag VARCHAR(16) NULL";
+    assert_drop_and_readd_sql(
+        sql,
+        &hot_takes_with(&["text_flag"]),
+        &hot_takes_with(&["note", "Text_Flag"]),
+        "ALTER TABLE `home_feed_hot_takes` DROP COLUMN `text_flag`, ADD COLUMN `note` VARCHAR(16) NULL DEFAULT NULL, ADD COLUMN `Text_Flag` VARCHAR(16) NULL DEFAULT NULL",
     );
 }
 
-/// MariaDB resets the re-added column; a matching final schema would otherwise suppress target DDL
-/// and checkpoint past the event with the old values still on MySQL.
 #[test]
-fn unguarded_drop_and_readd_of_same_column_blocks() {
-    for sql in [
-        "ALTER TABLE home_feed_hot_takes DROP COLUMN text_flag, ADD COLUMN text_flag VARCHAR(16) NULL",
-        "ALTER TABLE home_feed_hot_takes DROP COLUMN text_flag, ADD COLUMN TEXT_FLAG VARCHAR(16) NULL, ALGORITHM=COPY, LOCK=SHARED",
-    ] {
-        let target = hot_takes_with(&["text_flag"]);
+fn drop_and_readd_omits_an_unrelated_converged_guarded_add() {
+    let sql = "ALTER TABLE home_feed_hot_takes DROP COLUMN IF EXISTS text_flag, ADD COLUMN IF NOT EXISTS note VARCHAR(16) NULL, ADD COLUMN text_flag VARCHAR(16) NULL";
+    let target = hot_takes_with(&["note", "text_flag"]);
+    let evidence = assert_drop_and_readd_sql(
+        sql,
+        &target,
+        &target,
+        "ALTER TABLE `home_feed_hot_takes` DROP COLUMN `text_flag`, ADD COLUMN `text_flag` VARCHAR(16) NULL DEFAULT NULL",
+    );
+    assert_eq!(evidence.pre_state, evidence.expected_post_state);
+}
 
-        let error = transform_production_alter_table_with_target(sql, &target)
-            .expect_err("unguarded drop and re-add must not emit or suppress target DDL");
-        assert!(error.contains("re-adds the same column"), "{sql}: {error}");
-        let operation = parse_ddl_operation(sql).unwrap();
-        let evidence_error = build_semantic_evidence(&operation, &target, &target).unwrap_err();
-        assert!(
-            evidence_error.contains("re-adds the same column"),
-            "{sql}: {evidence_error}"
+#[test]
+fn drop_and_readd_with_absent_guarded_drop_emits_only_add() {
+    for add_guard in ["", "IF NOT EXISTS "] {
+        let sql = format!(
+            "ALTER TABLE home_feed_hot_takes DROP COLUMN IF EXISTS TEXT_FLAG, ADD COLUMN {add_guard}text_flag VARCHAR(16) NULL"
         );
+        let evidence = assert_drop_and_readd_sql(
+            &sql,
+            &hot_takes_with(&[]),
+            &hot_takes_with(&["text_flag"]),
+            "ALTER TABLE `home_feed_hot_takes` ADD COLUMN `text_flag` VARCHAR(16) NULL DEFAULT NULL",
+        );
+        assert_ne!(evidence.pre_state, evidence.expected_post_state, "{sql}");
     }
+}
+
+#[test]
+fn drop_and_readd_with_absent_unguarded_drop_fails() {
+    let sql = "ALTER TABLE home_feed_hot_takes DROP COLUMN text_flag, ADD COLUMN text_flag VARCHAR(16) NULL";
+    let target = hot_takes_with(&[]);
+    let error = transform_production_alter_table_with_target(sql, &target).unwrap_err();
+    assert!(error.contains("lacks `text_flag`"), "{error}");
+    let operation = parse_ddl_operation(sql).unwrap();
+    let error = build_semantic_evidence(&operation, &target, &target).unwrap_err();
+    assert!(error.contains("lacks `text_flag`"), "{error}");
+}
+
+#[test]
+fn guarded_add_then_drop_of_absent_column_keeps_add() {
+    let sql = "ALTER TABLE home_feed_hot_takes ADD COLUMN IF NOT EXISTS c VARCHAR(16) NULL, DROP COLUMN IF EXISTS c";
+    let absent = hot_takes_with(&[]);
+    let present = hot_takes_with(&["c"]);
+    assert_drop_and_readd_sql(
+        sql,
+        &absent,
+        &present,
+        "ALTER TABLE `home_feed_hot_takes` ADD COLUMN `c` VARCHAR(16) NULL DEFAULT NULL",
+    );
+    assert_drop_and_readd_sql(
+        sql,
+        &present,
+        &absent,
+        "ALTER TABLE `home_feed_hot_takes` DROP COLUMN `c`",
+    );
+}
+
+#[test]
+fn guarded_reset_deduplicates_case_variants_of_the_add() {
+    assert_drop_and_readd_sql(
+        "ALTER TABLE home_feed_hot_takes DROP COLUMN IF EXISTS c, ADD COLUMN IF NOT EXISTS c VARCHAR(16) NULL, ADD COLUMN IF NOT EXISTS C VARCHAR(16) NULL",
+        &hot_takes_with(&[]),
+        &hot_takes_with(&["c"]),
+        "ALTER TABLE `home_feed_hot_takes` ADD COLUMN `c` VARCHAR(16) NULL DEFAULT NULL",
+    );
+}
+
+#[test]
+fn reset_with_foreign_key_and_guarded_key_blocks() {
+    let mut target = reset_inventory();
+    let mut parent = target.inventory.tables[0].clone();
+    parent.name = "p".into();
+    parent.columns.truncate(1);
+    target.inventory.tables.push(parent);
+    assert_mixed_reset_blocks(
+        "ALTER TABLE t ADD COLUMN c VARCHAR(16) NULL, DROP COLUMN IF EXISTS c, ADD CONSTRAINT fk_p FOREIGN KEY (id) REFERENCES p(id) ON DELETE RESTRICT, ADD KEY IF NOT EXISTS fk_p (d)",
+        &target,
+    );
+}
+
+#[test]
+fn text_reset_with_guarded_unique_key_blocks() {
+    assert_mixed_reset_blocks(
+        "ALTER TABLE t ADD COLUMN c TEXT NULL, DROP COLUMN IF EXISTS c, ADD UNIQUE KEY IF NOT EXISTS ux (c)",
+        &reset_inventory(),
+    );
+}
+
+#[test]
+fn reset_with_other_index_clauses_blocks() {
+    let target = reset_inventory();
+    for clauses in [
+        "DROP INDEX ux, ADD UNIQUE KEY IF NOT EXISTS ux (d)",
+        "ADD UNIQUE KEY IF NOT EXISTS ux (d), DROP INDEX IF EXISTS UX, ADD UNIQUE KEY IF NOT EXISTS UX (c)",
+        "ADD KEY ux (d), ADD UNIQUE KEY IF NOT EXISTS UX (d)",
+        "DROP INDEX IF EXISTS `PRIMARY`",
+    ] {
+        let sql = format!("ALTER TABLE t DROP COLUMN c, ADD COLUMN c VARCHAR(16) NULL, {clauses}");
+        assert_mixed_reset_blocks(&sql, &target);
+    }
+}
+
+fn assert_mixed_reset_blocks(sql: &str, target: &SemanticSchemaSnapshot) {
+    let reason = "DROP COLUMN `c` re-adds the same column in one ALTER";
+    let operation = parse_ddl_operation(sql).unwrap();
+    assert_eq!(
+        transform_production_alter_table_with_target(sql, target).unwrap_err(),
+        reason,
+        "{sql}"
+    );
+    assert_eq!(
+        build_semantic_evidence(&operation, target, target).unwrap_err(),
+        reason,
+        "{sql}"
+    );
+}
+
+fn reset_inventory() -> SemanticSchemaSnapshot {
+    let mut target = hot_takes_with(&["d", "c"]);
+    let table = &mut target.inventory.tables[0];
+    table.name = "t".into();
+    table.columns.remove(1);
+    for (position, column) in table.columns.iter_mut().enumerate() {
+        column.ordinal_position = position as u32 + 1;
+        column.column_type = "int".into();
+        column.data_type = "int".into();
+        column.character_set = None;
+        column.collation = None;
+        column.extra.clear();
+    }
+    target
+}
+
+fn assert_drop_and_readd_sql(
+    sql: &str,
+    target: &SemanticSchemaSnapshot,
+    expected: &SemanticSchemaSnapshot,
+    expected_sql: &str,
+) -> DdlSemanticEvidence {
+    assert!(supports_production_alter_table(sql), "{sql}");
+    let transformation = transform_production_alter_table_with_target(sql, target).unwrap();
+    assert_eq!(
+        transformation.target_sql.as_deref(),
+        Some(expected_sql),
+        "{sql}"
+    );
+    let operation = parse_ddl_operation(sql).unwrap();
+    let evidence = build_semantic_evidence(&operation, target, target).unwrap();
+    assert_eq!(
+        evidence.expected_post_state,
+        super::super::canonical::observe_operation_state(expected, &operation).unwrap(),
+        "{sql}"
+    );
+    evidence
 }
 
 #[test]

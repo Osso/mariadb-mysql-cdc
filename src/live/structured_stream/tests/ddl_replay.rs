@@ -1,4 +1,5 @@
 use super::*;
+use crate::live::ddl_semantics::DDL_TRANSFORMATION_VERSION;
 
 const REPLICATED_CTAS_CREATE_SQL: &str = "CREATE TABLE `artists_total_projects_bak_20261127` (\n  `id` mediumint(8) unsigned NOT NULL DEFAULT 0,\n  `total_projects` mediumint(3) unsigned NOT NULL DEFAULT 0\n)";
 const REPLICATED_CTAS_QUERY_END: u64 = 241_148_243;
@@ -655,10 +656,10 @@ fn existing_translation_pending_content_sections_seen_columns_replays_and_checkp
     let mut applier = crate::row::RowApplier::new(executor);
     let journal = RecordingDdlReplayJournal::with_operations(operations.clone());
     *journal.status.borrow_mut() = Some(DdlReplayStatus::TranslationPending);
-    let semantic_inventory = RecordingSemanticInventory {
-        use_live_transform: true,
-        ..RecordingSemanticInventory::default()
-    };
+    let mut semantic_inventory = RecordingSemanticInventory::default();
+    semantic_inventory.evidence.transformation_version = DDL_TRANSFORMATION_VERSION.into();
+    semantic_inventory.evidence.generated_sql =
+        Some(CONTENT_SECTIONS_EVENTS_RAW_SEEN_TARGET_SQL.into());
     let resolver = FixtureSchemaResolver;
     let mut state = StructuredEventState::new(Some("globalcomix".to_string()));
     let mut current_file = "mysqld-bin.002893".to_string();
@@ -837,14 +838,13 @@ fn existing_content_sections_seen_columns_are_checkpointed_without_target_ddl() 
     *journal.status.borrow_mut() = Some(DdlReplayStatus::TranslationPending);
     let semantic_inventory = RecordingSemanticInventory {
         evidence: super::super::super::ddl_semantics::DdlSemanticEvidence {
-            transformation_version: "test-v1".to_string(),
-            generated_sql: Some(CONTENT_SECTIONS_EVENTS_RAW_SEEN_TARGET_SQL.to_string()),
+            transformation_version: DDL_TRANSFORMATION_VERSION.into(),
+            generated_sql: None,
             canonical_ast: "{\"family\":\"table\"}".to_string(),
             pre_state: "already-applied".to_string(),
             expected_post_state: "already-applied".to_string(),
         },
         observed_state: "already-applied".to_string(),
-        use_live_transform: true,
         ..RecordingSemanticInventory::default()
     };
     let resolver = FixtureSchemaResolver;
@@ -1128,6 +1128,13 @@ fn standalone_keyless_no_options_create_stays_translation_pending_without_execut
 fn escaped_default_stays_pending_without_target_or_checkpoint_execution() {
     assert_translation_pending_without_execution(
         r"ALTER TABLE accounts ALTER COLUMN handle SET DEFAULT 'line\nbreak'",
+    );
+}
+
+#[test]
+fn drop_and_readd_with_unsupported_type_stays_translation_pending() {
+    assert_translation_pending_without_execution(
+        "ALTER TABLE home_feed_hot_takes DROP COLUMN IF EXISTS text_flag, ADD COLUMN IF NOT EXISTS text_flag GEOMETRY NULL",
     );
 }
 

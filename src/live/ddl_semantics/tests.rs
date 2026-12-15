@@ -3926,9 +3926,11 @@ mod verdict_guards;
 
 #[test]
 fn reader_memory_guarded_alter_transforms_to_unguarded_mysql8_sql() {
-    let transformation = globalcomix_inventory()
-        .transform_sql(READER_MEMORY_PROFILES_GUARDED_ALTER)
-        .expect("guarded reader_memory_profiles ALTER must be translatable");
+    let transformation = super::transform::transform_production_alter_table_with_target(
+        READER_MEMORY_PROFILES_GUARDED_ALTER,
+        &reader_memory_profiles_target(),
+    )
+    .expect("guarded reader_memory_profiles ALTER must be translatable");
     assert_eq!(
         transformation.target_sql.as_deref(),
         Some(

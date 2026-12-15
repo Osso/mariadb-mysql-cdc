@@ -3,7 +3,7 @@ use super::query_charset_context::{SourceSqlMode, decode_query_charset_context};
 use crate::inventory::{
     InventoryConfig, MariaDbInventoryReader, SourceMasterCoordinate, build_inventory,
 };
-use model::{DdlOperation, TableRuntimeState};
+use model::{ColumnResetObservation, DdlOperation, TableRuntimeState};
 use std::collections::BTreeSet;
 
 mod canonical;
@@ -214,11 +214,11 @@ impl LiveDdlSemanticInventory {
     fn snapshot(
         reader: &MariaDbInventoryReader,
         schema: &str,
-        operation: &DdlOperation,
+        tables: &[&str],
     ) -> Result<SemanticSchemaSnapshot, String> {
         let inventory = build_inventory(schema, reader)
             .map_err(|error| format!("failed to build semantic inventory for {schema}: {error}"))?;
-        let table_runtime = read_affected_runtime(reader, schema, operation, &inventory)?;
+        let table_runtime = read_affected_runtime(reader, schema, tables, &inventory)?;
         Ok(SemanticSchemaSnapshot {
             inventory,
             table_runtime,
@@ -227,7 +227,8 @@ impl LiveDdlSemanticInventory {
     }
 
     fn target_snapshot(&self, operation: &DdlOperation) -> Result<SemanticSchemaSnapshot, String> {
-        let mut snapshot = Self::snapshot(&self.target, &self.target_schema, operation)?;
+        let tables = affected_tables(operation);
+        let mut snapshot = Self::snapshot(&self.target, &self.target_schema, &tables)?;
         if let Some(ast) = &operation.alter_table_ast {
             let names = ast
                 .clauses
@@ -306,11 +307,11 @@ impl LiveDdlSemanticInventory {
 fn read_affected_runtime(
     reader: &MariaDbInventoryReader,
     schema: &str,
-    operation: &DdlOperation,
+    tables: &[&str],
     inventory: &crate::inventory::SchemaInventory,
 ) -> Result<std::collections::BTreeMap<String, TableRuntimeState>, String> {
     let mut runtime = std::collections::BTreeMap::new();
-    for table in affected_tables(operation) {
+    for &table in tables {
         if inventory.tables.iter().any(|item| item.name == table) {
             let value = reader.read_table_runtime(schema, table).map_err(|error| {
                 format!("failed to read semantic runtime for {schema}.{table}: {error}")
@@ -637,6 +638,9 @@ impl DdlSemanticInventory for LiveDdlSemanticInventory {
         sql: &str,
         evidence: &DdlSemanticEvidence,
     ) -> Result<String, String> {
+        if let Some(observation) = column_reset_observation(evidence)? {
+            return self.observe_column_reset(&observation);
+        }
         let mode = source_mode_from_evidence(evidence)?;
         let operation = if evidence_uses_replicated_ctas_create(evidence)? {
             parse_replicated_ctas_operation_with_mode(sql, mode)?
@@ -801,24 +805,7 @@ impl LiveDdlSemanticInventory {
                 matches!(clause, model::ParsedAlterClause::AlterColumnDefault { .. })
             });
             if alters_default
-                || ast.clauses.iter().any(|clause| {
-                    matches!(
-                        clause,
-                        model::ParsedAlterClause::AddCheck {
-                            if_not_exists: true,
-                            ..
-                        } | model::ParsedAlterClause::DropIndex(model::ParsedDropIndexAst {
-                            if_exists: true,
-                            ..
-                        }) | model::ParsedAlterClause::DropColumn(model::ParsedDropColumnAst {
-                            if_exists: true,
-                            ..
-                        }) | model::ParsedAlterClause::AddKey {
-                            index: model::ParsedIndexAst { unique: true, .. },
-                            if_not_exists: true,
-                        }
-                    )
-                })
+                || ast.needs_guarded_replay_plan()
                 || transform::is_approved_llm_audit_turns_alter(sql)
             {
                 let operation = parse_semantic_operation_with_mode(sql, mode)?;
@@ -863,7 +850,7 @@ impl LiveDdlSemanticInventory {
             return evidence;
         }
         if requires_translated_evidence(sql, operation) {
-            return capture_translated_evidence(self, operation, &target_before);
+            return capture_translated_evidence(self, sql, operation, &target_before);
         }
         capture_source_evidence(
             self,
@@ -939,10 +926,24 @@ impl LiveDdlSemanticInventory {
             self.validate_observed_create_foreign_keys(ast, &before)?;
         }
         if let Some(ast) = operation.alter_table_ast.as_ref() {
-            self.validate_observed_json_alias_checks(ast, &before)?;
+            let columns = ast
+                .clauses
+                .iter()
+                .filter_map(model::ParsedAlterClause::added_json_alias);
+            self.validate_observed_json_alias_checks(&ast.table, columns, &before)?;
             self.validate_observed_alter_foreign_keys(ast)?;
         }
         observe_operation_state(&before, operation)
+    }
+
+    fn observe_column_reset(&self, observation: &ColumnResetObservation) -> Result<String, String> {
+        let tables = [observation.table.as_str()];
+        let before = Self::snapshot(&self.target, &self.target_schema, &tables)?;
+        let after = Self::snapshot(&self.target, &self.target_schema, &tables)?;
+        validate_target_snapshot_consistency(&before, &after)?;
+        let columns = observation.json_alias_columns.iter().map(String::as_str);
+        self.validate_observed_json_alias_checks(&observation.table, columns, &before)?;
+        canonical::canonical_table_structure_state(&before, &observation.table)
     }
 }
 
@@ -978,45 +979,33 @@ impl LiveDdlSemanticInventory {
         Ok(evidence)
     }
 
-    fn validate_observed_json_alias_checks(
+    fn validate_observed_json_alias_checks<'a>(
         &self,
-        ast: &model::ParsedAlterTableAst,
+        table_name: &str,
+        columns: impl Iterator<Item = &'a str>,
         snapshot: &SemanticSchemaSnapshot,
     ) -> Result<(), String> {
         let Some(table) = snapshot
             .inventory
             .tables
             .iter()
-            .find(|table| table.name == ast.table)
+            .find(|table| table.name == table_name)
         else {
             return Ok(());
         };
-        let columns = ast
-            .clauses
-            .iter()
-            .filter_map(|clause| match clause {
-                model::ParsedAlterClause::AddColumn(column)
-                    if column.data_type == "json"
-                        && table
-                            .columns
-                            .iter()
-                            .any(|existing| existing.name == column.name) =>
-                {
-                    Some(column)
-                }
-                _ => None,
-            })
+        let columns = columns
+            .filter(|&column| table.columns.iter().any(|existing| existing.name == column))
             .collect::<Vec<_>>();
         if columns.is_empty() {
             return Ok(());
         }
         let before = self
             .target
-            .read_table_check_constraints(&self.target_schema, &ast.table)
+            .read_table_check_constraints(&self.target_schema, table_name)
             .map_err(|error| format!("failed to read JSON alias CHECK constraints: {error}"))?;
         let after = self
             .target
-            .read_table_check_constraints(&self.target_schema, &ast.table)
+            .read_table_check_constraints(&self.target_schema, table_name)
             .map_err(|error| format!("failed to reread JSON alias CHECK constraints: {error}"))?;
         if before != after {
             return Err("JSON alias CHECK constraints changed during observation".into());
@@ -1128,6 +1117,17 @@ fn evidence_uses_replicated_ctas_create(evidence: &DdlSemanticEvidence) -> Resul
     Ok(ast.get("replicated_ctas_create") == Some(&serde_json::Value::Bool(true)))
 }
 
+fn column_reset_observation(
+    evidence: &DdlSemanticEvidence,
+) -> Result<Option<ColumnResetObservation>, String> {
+    let ast: serde_json::Value = serde_json::from_str(&evidence.canonical_ast)
+        .map_err(|error| format!("DDL evidence JSON: {error}"))?;
+    ast.get("column_reset_observation")
+        .map(serde::Deserialize::deserialize)
+        .transpose()
+        .map_err(|error| format!("column reset observation evidence: {error}"))
+}
+
 fn source_mode_from_evidence(evidence: &DdlSemanticEvidence) -> Result<SourceSqlMode, String> {
     let ast: serde_json::Value = serde_json::from_str(&evidence.canonical_ast)
         .map_err(|error| format!("DDL evidence JSON: {error}"))?;
@@ -1169,8 +1169,9 @@ fn capture_assistant_reply_reports_create_evidence(
         .source
         .read_source_master_coordinate()
         .map_err(|error| format!("failed to fence source schema: {error}"))?;
+    let tables = affected_tables(operation);
     let source =
-        LiveDdlSemanticInventory::snapshot(&inventory.source, &inventory.source_schema, operation)?;
+        LiveDdlSemanticInventory::snapshot(&inventory.source, &inventory.source_schema, &tables)?;
     let source_after = inventory
         .source
         .read_source_master_coordinate()
@@ -1321,11 +1322,23 @@ fn capture_fenced_create_table_evidence(
 
 fn capture_translated_evidence(
     inventory: &LiveDdlSemanticInventory,
+    sql: &str,
     operation: &DdlOperation,
     target_before: &SemanticSchemaSnapshot,
 ) -> Result<DdlSemanticEvidence, String> {
     let target_after = inventory.target_snapshot(operation)?;
     validate_target_snapshot_consistency(target_before, &target_after)?;
+    if let Some(ast) = &operation.alter_table_ast
+        && ast.needs_guarded_replay_plan()
+    {
+        let plan = canonical::plan_alter_replay(target_before, ast)?;
+        let transformation =
+            transform::transform_effective_alter(sql, target_before, ast, &plan.effective)?;
+        let mut evidence = canonical::build_alter_evidence(operation, target_before, ast, &plan)?;
+        evidence.transformation_version = transformation.version.to_string();
+        evidence.generated_sql = transformation.target_sql;
+        return Ok(evidence);
+    }
     build_semantic_evidence(operation, target_before, target_before)
 }
 
@@ -1342,8 +1355,9 @@ fn capture_source_evidence(
         .map_err(|error| {
             format!("failed to read source coordinate before semantic inventory: {error}")
         })?;
+    let tables = affected_tables(operation);
     let source =
-        LiveDdlSemanticInventory::snapshot(&inventory.source, &inventory.source_schema, operation)?;
+        LiveDdlSemanticInventory::snapshot(&inventory.source, &inventory.source_schema, &tables)?;
     let after = inventory
         .source
         .read_source_master_coordinate()
