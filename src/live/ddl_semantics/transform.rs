@@ -139,7 +139,6 @@ pub fn transform_production_alter_table_with_mode(
     if !supports_parsed_production_alter(&ast) {
         return Err("unsupported production ALTER TABLE shape".to_string());
     }
-    ast.validate_column_reset_scope()?;
     if ast.recreates_column() {
         return Err("DROP and re-add COLUMN requires target semantic state".into());
     }
