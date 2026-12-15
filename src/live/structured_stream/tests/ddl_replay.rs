@@ -735,6 +735,100 @@ fn existing_translation_pending_content_sections_seen_columns_replays_and_checkp
 }
 
 #[test]
+fn existing_translation_pending_comics_assets_files_nsfw_score_replays_and_checkpoints() {
+    let operations = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let executor = TransactionRecordingExecutor::with_operations(operations.clone());
+    let mut applier = crate::row::RowApplier::new(executor);
+    let journal = RecordingDdlReplayJournal::with_operations(operations.clone());
+    *journal.status.borrow_mut() = Some(DdlReplayStatus::TranslationPending);
+    let semantic_inventory = RecordingSemanticInventory {
+        use_live_transform: true,
+        ..RecordingSemanticInventory::default()
+    };
+    let resolver = FixtureSchemaResolver;
+    let mut state = StructuredEventState::new(Some("globalcomix".to_string()));
+    let mut current_file = "mysqld-bin.003816".to_string();
+    let mut transaction = TargetTransaction::default();
+    let event = BinlogEvent::QueryEvent(QueryEvent {
+        thread_id: 1,
+        duration: 0,
+        error_code: 0,
+        status_variables: Vec::new(),
+        database_name: "globalcomix".to_string(),
+        sql_statement: include_str!(
+            "../../../../fixtures/ddl/alter-comics-assets-files-nsfw-score.sql"
+        )
+        .trim_end()
+        .to_string(),
+    });
+    let mut context = StreamEventContext {
+        schema_resolver: &resolver,
+        state: &mut state,
+        target_transaction: &mut transaction,
+        checkpoint_store: Some(&NoopCheckpointStore),
+        transaction_checkpoint_table: Some("cdc.stream_checkpoint"),
+        transaction_checkpoint_name: Some(
+            "stream-binlog:globalcomix-prod-mariadb-resync-2026-08-13",
+        ),
+        current_file: &mut current_file,
+        group_config: TargetTransactionGroupConfig::default(),
+    };
+    let header = EventHeader {
+        timestamp: 0,
+        event_type: 2,
+        server_id: 3,
+        event_length: 351,
+        next_event_position: 581_119_829,
+        event_flags: 0,
+    };
+
+    let outcome = handle_ddl_event(
+        &mut applier,
+        &journal,
+        &semantic_inventory,
+        "globalcomix-prod-mariadb-resync-2026-08-13",
+        &mut context,
+        &header,
+        &event,
+    )
+    .expect("existing DECIMAL UNSIGNED INSTANT barrier must recover automatically")
+    .expect("DDL outcome");
+
+    assert_eq!(
+        outcome.resume_coordinate,
+        Some(BinlogCoordinate {
+            file: "mysqld-bin.003816".to_string(),
+            position: 581_119_829,
+        })
+    );
+    assert_eq!(
+        journal
+            .evidence
+            .borrow()
+            .as_ref()
+            .and_then(|evidence| evidence.generated_sql.as_deref()),
+        Some(concat!(
+            "ALTER TABLE `comics_assets_files` ADD COLUMN `nsfw_score` DECIMAL(5,4) UNSIGNED NULL DEFAULT NULL ",
+            "COMMENT 'Page NSFW scanner explicit probability 0-1; NULL not scanned or scanned before scores were stored' ",
+            "AFTER `nsfw_verdict`, ALGORITHM=INSTANT",
+        ))
+    );
+    assert_eq!(
+        operations.borrow().as_slice(),
+        &[
+            "PROMOTE",
+            "EXEC",
+            "APPLIED",
+            "BEGIN",
+            "LOCK_CHECKPOINT",
+            "EXEC",
+            "CHECKPOINT",
+            "COMMIT",
+        ]
+    );
+}
+
+#[test]
 fn existing_content_sections_seen_columns_are_checkpointed_without_target_ddl() {
     let operations = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let executor = TransactionRecordingExecutor::with_operations(operations.clone());

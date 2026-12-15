@@ -42,7 +42,10 @@ fn parse_type_details(
         }
         "decimal" => {
             let (precision, scale, next) = parse_decimal_size(tokens, quoted, index)?;
-            Ok((format!("decimal({precision},{scale})"), next))
+            // MySQL 8.4 deprecates but still enforces DECIMAL UNSIGNED; keep it for schema parity.
+            let (unsigned, next) = parse_signedness(tokens, quoted, next)?;
+            let suffix = if unsigned { " unsigned" } else { "" };
+            Ok((format!("decimal({precision},{scale}){suffix}"), next))
         }
         "float" | "double" => parse_float_type(tokens, quoted, data_type, index),
         "char" | "varchar" | "binary" | "varbinary" => {
@@ -362,6 +365,13 @@ mod tests {
             ("NUMERIC", "decimal(10,0)", "decimal", 1),
             ("DECIMAL ( 65 , 30 )", "decimal(65,30)", "decimal", 6),
             ("DECIMAL ( 9 )", "decimal(9,0)", "decimal", 4),
+            (
+                "DECIMAL ( 5 , 4 ) UNSIGNED",
+                "decimal(5,4) unsigned",
+                "decimal",
+                7,
+            ),
+            ("NUMERIC SIGNED", "decimal(10,0)", "decimal", 2),
             ("FLOAT UNSIGNED", "float unsigned", "float", 2),
             ("DOUBLE PRECISION", "double", "double", 2),
             ("VARCHAR ( 65535 )", "varchar(65535)", "varchar", 4),
@@ -421,6 +431,8 @@ mod tests {
             "REAL",
             "INT ZEROFILL",
             "INT UNSIGNED ZEROFILL",
+            "DECIMAL ( 5 , 4 ) UNSIGNED ZEROFILL",
+            "DECIMAL ( 5 , 4 ) ZEROFILL",
             "BOOL UNSIGNED",
             "VARCHAR ( 2 ) UNSIGNED",
             "INT UNSIGNED SIGNED",
@@ -439,6 +451,7 @@ mod tests {
             ("CHAR ( 2 )", 1),
             ("CHAR ( 2 )", 2),
             ("DECIMAL ( 5 , 2 )", 4),
+            ("DECIMAL ( 5 , 2 ) UNSIGNED", 6),
             ("DOUBLE PRECISION", 1),
         ] {
             let tokens = source
@@ -481,6 +494,7 @@ mod tests {
             ),
             ("decimal(4,0)", "-0", "0"),
             ("decimal(2,2)", "0.12", "0.12"),
+            ("decimal(5,4) unsigned", "0.5", "0.5000"),
             ("float", "1.5e2", "150"),
             ("double unsigned", "3.25", "3.25"),
         ];
@@ -506,6 +520,7 @@ mod tests {
             ("int", "1e2"),
             ("decimal(5,2)", "1000"),
             ("decimal(5,2)", "1.234"),
+            ("decimal(5,4) unsigned", "-0.5"),
             ("decimal(5,2)", "NaN"),
             ("decimal(4,0)", "0.1"),
             ("float", "1e999"),
