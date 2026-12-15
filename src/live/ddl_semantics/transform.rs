@@ -346,7 +346,7 @@ fn fold_new_column_defaults(
     let mut normalized = ast.clone();
     normalized.clauses.clear();
     let mut added = std::collections::BTreeMap::new();
-    for clause in &ast.clauses {
+    for clause in super::canonical::effective_alter_clauses(target, ast) {
         let new_column = match clause {
             ParsedAlterClause::AddColumn(column)
                 if !snapshot_has_column(&state, &ast.table, &column.name) =>

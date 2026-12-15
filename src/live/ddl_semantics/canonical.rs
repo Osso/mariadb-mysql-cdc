@@ -941,10 +941,41 @@ fn translated_alter_table_post_state(
         .ok_or_else(|| "ALTER TABLE DDL lacks parsed AST".to_string())?;
     validate_guarded_clause_pre_state(target, ast)?;
     let mut expected = target.clone();
-    for clause in &ast.clauses {
+    for clause in effective_alter_clauses(target, ast) {
         apply_alter_clause(&mut expected, ast, clause)?;
     }
     canonical_alter_structure_state(&expected, ast)
+}
+
+pub(super) fn effective_alter_clauses<'a>(
+    target: &'a SemanticSchemaSnapshot,
+    ast: &'a ParsedAlterTableAst,
+) -> impl Iterator<Item = &'a ParsedAlterClause> {
+    let table = find_table(target, &ast.table);
+    let column_existed = move |name: &str| {
+        table.is_some_and(|table| {
+            table
+                .columns
+                .iter()
+                .any(|c| c.name.eq_ignore_ascii_case(name))
+        })
+    };
+    // MariaDB checks guards on a drop/re-add pair before it changes the table.
+    ast.clauses
+        .iter()
+        .enumerate()
+        .filter_map(move |(index, clause)| {
+            let skip = match clause {
+                ParsedAlterClause::AddColumn(column) if column.if_not_exists => {
+                    is_readded_column(ast, index) && column_existed(&column.name)
+                }
+                ParsedAlterClause::DropColumn(column) if column.if_exists => {
+                    ast.readds_dropped_column(index) && !column_existed(&column.name)
+                }
+                _ => false,
+            };
+            (!skip).then_some(clause)
+        })
 }
 
 fn is_readded_column(ast: &ParsedAlterTableAst, add_index: usize) -> bool {
@@ -964,7 +995,7 @@ pub(super) fn validate_guarded_clause_pre_state(
     target: &SemanticSchemaSnapshot,
     ast: &ParsedAlterTableAst,
 ) -> Result<(), String> {
-    // Re-added columns use the state after their DROP, not the original target inventory.
+    // Pairs use MariaDB's guard semantics, not the independent-add convergence check.
     let guarded_additions = ast
         .clauses
         .iter()

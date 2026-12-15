@@ -921,7 +921,7 @@ fn drop_and_readd_resets_existing_values_with_equal_schema() {
         "root",
         ROOT_PASSWORD,
         "USE zero_ddl_fixture; \
-         ALTER TABLE source_seed DROP COLUMN IF EXISTS VALUE_TEXT, ADD COLUMN IF NOT EXISTS value_text VARCHAR(32) NULL; \
+         ALTER TABLE source_seed DROP COLUMN IF EXISTS VALUE_TEXT, ADD COLUMN value_text VARCHAR(32) NULL; \
          INSERT INTO later_rows VALUES (103, 'after column reset');",
     );
     wait_for_later_row(&fixture, 103);
@@ -938,8 +938,50 @@ fn drop_and_readd_resets_existing_values_with_equal_schema() {
         journal.trim(),
         concat!(
             "checkpointed\t1\tALTER TABLE `source_seed` DROP COLUMN `value_text`, ",
-            "ADD COLUMN `value_text` VARCHAR(32) NULL",
+            "ADD COLUMN `value_text` VARCHAR(32) NULL DEFAULT NULL",
         )
+    );
+}
+
+#[test]
+#[ignore = "starts locally available MariaDB 11.8.8 and MySQL 8.4.11 containers; images are never pulled"]
+fn drop_and_readd_with_present_guarded_add_leaves_column_absent() {
+    let fixture = NativeDdlFixture::start("guarded-readd", "--binlog-legacy-event-pos=ON");
+    let source = &fixture.source;
+    let target = &fixture.target;
+    let columns = "SELECT COLUMN_NAME FROM information_schema.columns \
+                   WHERE TABLE_SCHEMA='zero_ddl_fixture' AND TABLE_NAME='source_seed' \
+                   ORDER BY ORDINAL_POSITION;";
+    for database in [source, target] {
+        assert_eq!(
+            database.sql("root", ROOT_PASSWORD, columns).trim(),
+            "id\nvalue_text"
+        );
+    }
+    let warnings = source.sql(
+        "root",
+        ROOT_PASSWORD,
+        "USE zero_ddl_fixture; \
+         ALTER TABLE source_seed DROP COLUMN IF EXISTS VALUE_TEXT, ADD COLUMN IF NOT EXISTS value_text VARCHAR(32) NULL; \
+         SHOW WARNINGS; INSERT INTO later_rows VALUES (104, 'after guarded removal');",
+    );
+    assert_eq!(
+        warnings.trim(),
+        "Note\t1060\tDuplicate column name 'value_text'"
+    );
+    wait_for_later_row(&fixture, 104);
+    for database in [source, target] {
+        assert_eq!(database.sql("root", ROOT_PASSWORD, columns).trim(), "id");
+    }
+    let journal = target.sql(
+        "root",
+        ROOT_PASSWORD,
+        "SELECT status, BINARY pre_state = BINARY expected_post_state, generated_sql \
+         FROM cdc.ddl_replay_journal WHERE raw_sql LIKE '%ADD COLUMN IF NOT EXISTS value_text%';",
+    );
+    assert_eq!(
+        journal.trim(),
+        "checkpointed\t0\tALTER TABLE `source_seed` DROP COLUMN `value_text`"
     );
 }
 

@@ -45,60 +45,74 @@ fn guarded_drop_with_remaining_column_and_present_add_blocks() {
 #[test]
 fn drop_and_readd_emits_sql_even_with_converged_schema() {
     let target = hot_takes_with(&["text_flag"]);
-    for (drop_guard, add_guard, drop_name) in [
-        ("", "", "text_flag"),
-        ("IF EXISTS ", "IF NOT EXISTS ", "text_flag"),
-        ("IF EXISTS ", "", "text_flag"),
-        ("", "IF NOT EXISTS ", "text_flag"),
-        ("", "IF NOT EXISTS ", "TEXT_FLAG"),
-    ] {
+    for drop in ["text_flag", "IF EXISTS text_flag", "TEXT_FLAG"] {
         let sql = format!(
-            "ALTER TABLE home_feed_hot_takes DROP COLUMN {drop_guard}{drop_name}, ADD COLUMN {add_guard}text_flag VARCHAR(16) NULL"
+            "ALTER TABLE home_feed_hot_takes DROP COLUMN {drop}, ADD COLUMN text_flag VARCHAR(16) NULL"
         );
         let evidence = assert_drop_and_readd_sql(
             &sql,
             &target,
             &target,
-            "ALTER TABLE `home_feed_hot_takes` DROP COLUMN `text_flag`, ADD COLUMN `text_flag` VARCHAR(16) NULL",
+            "ALTER TABLE `home_feed_hot_takes` DROP COLUMN `text_flag`, ADD COLUMN `text_flag` VARCHAR(16) NULL DEFAULT NULL",
         );
         assert_eq!(evidence.pre_state, evidence.expected_post_state, "{sql}");
     }
 }
 
 #[test]
+fn guarded_readd_of_present_column_emits_only_drop() {
+    for drop in ["text_flag", "IF EXISTS TEXT_FLAG"] {
+        let sql = format!(
+            "ALTER TABLE home_feed_hot_takes DROP COLUMN {drop}, ADD COLUMN IF NOT EXISTS Text_Flag VARCHAR(16) NULL"
+        );
+        let evidence = assert_drop_and_readd_sql(
+            &sql,
+            &hot_takes_with(&["text_flag"]),
+            &hot_takes_with(&[]),
+            "ALTER TABLE `home_feed_hot_takes` DROP COLUMN `text_flag`",
+        );
+        assert_ne!(evidence.pre_state, evidence.expected_post_state, "{sql}");
+    }
+}
+
+#[test]
 fn drop_and_readd_keeps_source_order_and_add_spelling() {
-    let sql = "ALTER TABLE home_feed_hot_takes DROP COLUMN IF EXISTS TEXT_FLAG, ADD COLUMN note VARCHAR(16) NULL, ADD COLUMN IF NOT EXISTS Text_Flag VARCHAR(16) NULL";
+    let sql = "ALTER TABLE home_feed_hot_takes DROP COLUMN IF EXISTS TEXT_FLAG, ADD COLUMN note VARCHAR(16) NULL, ADD COLUMN Text_Flag VARCHAR(16) NULL";
     assert_drop_and_readd_sql(
         sql,
         &hot_takes_with(&["text_flag"]),
         &hot_takes_with(&["note", "Text_Flag"]),
-        "ALTER TABLE `home_feed_hot_takes` DROP COLUMN `text_flag`, ADD COLUMN `note` VARCHAR(16) NULL, ADD COLUMN `Text_Flag` VARCHAR(16) NULL",
+        "ALTER TABLE `home_feed_hot_takes` DROP COLUMN `text_flag`, ADD COLUMN `note` VARCHAR(16) NULL DEFAULT NULL, ADD COLUMN `Text_Flag` VARCHAR(16) NULL DEFAULT NULL",
     );
 }
 
 #[test]
 fn drop_and_readd_omits_an_unrelated_converged_guarded_add() {
-    let sql = "ALTER TABLE home_feed_hot_takes DROP COLUMN IF EXISTS text_flag, ADD COLUMN IF NOT EXISTS note VARCHAR(16) NULL, ADD COLUMN IF NOT EXISTS text_flag VARCHAR(16) NULL";
+    let sql = "ALTER TABLE home_feed_hot_takes DROP COLUMN IF EXISTS text_flag, ADD COLUMN IF NOT EXISTS note VARCHAR(16) NULL, ADD COLUMN text_flag VARCHAR(16) NULL";
     let target = hot_takes_with(&["note", "text_flag"]);
     let evidence = assert_drop_and_readd_sql(
         sql,
         &target,
         &target,
-        "ALTER TABLE `home_feed_hot_takes` DROP COLUMN `text_flag`, ADD COLUMN `text_flag` VARCHAR(16) NULL",
+        "ALTER TABLE `home_feed_hot_takes` DROP COLUMN `text_flag`, ADD COLUMN `text_flag` VARCHAR(16) NULL DEFAULT NULL",
     );
     assert_eq!(evidence.pre_state, evidence.expected_post_state);
 }
 
 #[test]
 fn drop_and_readd_with_absent_guarded_drop_emits_only_add() {
-    let sql = "ALTER TABLE home_feed_hot_takes DROP COLUMN IF EXISTS TEXT_FLAG, ADD COLUMN IF NOT EXISTS text_flag VARCHAR(16) NULL";
-    let evidence = assert_drop_and_readd_sql(
-        sql,
-        &hot_takes_with(&[]),
-        &hot_takes_with(&["text_flag"]),
-        "ALTER TABLE `home_feed_hot_takes` ADD COLUMN `text_flag` VARCHAR(16) NULL",
-    );
-    assert_ne!(evidence.pre_state, evidence.expected_post_state);
+    for add_guard in ["", "IF NOT EXISTS "] {
+        let sql = format!(
+            "ALTER TABLE home_feed_hot_takes DROP COLUMN IF EXISTS TEXT_FLAG, ADD COLUMN {add_guard}text_flag VARCHAR(16) NULL"
+        );
+        let evidence = assert_drop_and_readd_sql(
+            &sql,
+            &hot_takes_with(&[]),
+            &hot_takes_with(&["text_flag"]),
+            "ALTER TABLE `home_feed_hot_takes` ADD COLUMN `text_flag` VARCHAR(16) NULL DEFAULT NULL",
+        );
+        assert_ne!(evidence.pre_state, evidence.expected_post_state, "{sql}");
+    }
 }
 
 #[test]
