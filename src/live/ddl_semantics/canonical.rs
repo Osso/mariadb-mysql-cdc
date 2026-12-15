@@ -1,8 +1,8 @@
 use super::super::ddl_replay_journal::DdlFamily;
 use super::model::{
-    DdlObjectKind, DdlOperation, DdlSemanticEvidence, ParsedAddColumnAst, ParsedAlterAlgorithm,
-    ParsedAlterClause, ParsedAlterTableAst, ParsedColumnDefault, ParsedCreateTableAst,
-    ParsedIndexAst, ParsedIndexKeyPart, SemanticSchemaSnapshot,
+    DdlObjectKind, DdlOperation, DdlSemanticEvidence, ParsedAddColumnAst, ParsedAlterClause,
+    ParsedAlterTableAst, ParsedColumnDefault, ParsedCreateTableAst, ParsedIndexAst,
+    ParsedIndexKeyPart, SemanticSchemaSnapshot,
 };
 use serde_json::json;
 

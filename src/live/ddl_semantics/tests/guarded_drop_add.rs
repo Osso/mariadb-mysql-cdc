@@ -186,7 +186,7 @@ fn guarded_reset_deduplicates_index_and_drop_guards() {
     index.columns[0].prefix_length = None;
     expected.inventory.indexes.push(index);
     assert_drop_and_readd_sql(
-        "ALTER TABLE home_feed_hot_takes DROP COLUMN IF EXISTS c, DROP COLUMN IF EXISTS C, ADD COLUMN c VARCHAR(16) NULL, ADD UNIQUE KEY IF NOT EXISTS ux (d), DROP INDEX IF EXISTS UX, ADD UNIQUE INDEX IF NOT EXISTS UX (c)",
+        "ALTER TABLE home_feed_hot_takes DROP COLUMN IF EXISTS c, DROP COLUMN IF EXISTS C, ADD COLUMN c VARCHAR(16) NULL, ADD UNIQUE KEY IF NOT EXISTS ux (d), DROP INDEX IF EXISTS UX, ADD UNIQUE KEY IF NOT EXISTS UX (c)",
         &target,
         &expected,
         "ALTER TABLE `home_feed_hot_takes` DROP COLUMN `c`, ADD COLUMN `c` VARCHAR(16) NULL DEFAULT NULL, ADD UNIQUE KEY `ux` (`d`)",

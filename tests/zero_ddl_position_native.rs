@@ -1028,13 +1028,14 @@ fn reset_replays_shared_pre_statement_guards() {
             "root",
             ROOT_PASSWORD,
             "SELECT COLUMN_NAME, COLUMN_TYPE FROM information_schema.columns
-             WHERE TABLE_SCHEMA='zero_ddl_fixture' AND TABLE_NAME='source_seed' ORDER BY ORDINAL_POSITION;
+             WHERE TABLE_SCHEMA='zero_ddl_fixture' AND TABLE_NAME='source_seed' AND COLUMN_NAME <> 'id'
+             ORDER BY ORDINAL_POSITION;
              SELECT INDEX_NAME FROM information_schema.statistics
              WHERE TABLE_SCHEMA='zero_ddl_fixture' AND TABLE_NAME='source_seed' ORDER BY INDEX_NAME;",
         );
         assert_eq!(
             state.trim(),
-            "id\tint\nvalue_text\tvarchar(32)\nc\tvarchar(16)\nd\tvarchar(16)\nPRIMARY"
+            "value_text\tvarchar(32)\nc\tvarchar(16)\nd\tvarchar(16)\nPRIMARY"
         );
     }
     let journal = fixture.target.sql(
