@@ -282,6 +282,10 @@ fn comics_assets_files_nsfw_score_preserves_unsigned_decimal_comment_and_positio
             ("updated_at", "datetime", "datetime", true, None),
         ],
     );
+    assert_eq!(
+        transform_production_alter_table_with_target(source, &target),
+        Ok(transformation)
+    );
     let operation = parse_ddl_operation(source).expect("ALTER operation");
     let evidence = build_semantic_evidence(&operation, &target, &target)
         .expect("INSTANT DECIMAL UNSIGNED addition must derive semantic evidence");
