@@ -202,6 +202,15 @@ fn conflicting_key_types_stay_blocked() {
     assert!(build_semantic_evidence(&operation, &target, &target).is_err());
 }
 
+#[test]
+fn reset_with_unmodeled_primary_key_drop_stays_blocked() {
+    let sql = "ALTER TABLE home_feed_hot_takes DROP COLUMN c, ADD COLUMN c VARCHAR(16) NULL, DROP INDEX IF EXISTS `PRIMARY`";
+    let target = hot_takes_with(&["c"]);
+    let operation = parse_ddl_operation(sql).unwrap();
+    assert!(transform_production_alter_table_with_target(sql, &target).is_err());
+    assert!(build_semantic_evidence(&operation, &target, &target).is_err());
+}
+
 fn assert_drop_and_readd_sql(
     sql: &str,
     target: &SemanticSchemaSnapshot,

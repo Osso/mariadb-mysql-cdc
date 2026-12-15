@@ -30,6 +30,9 @@ impl AlterObject {
                 .columns
                 .iter()
                 .any(|column| column.name.eq_ignore_ascii_case(name)),
+            Self::Index(name) if name == "primary" => {
+                return Err("guarded PRIMARY key ALTER is not modeled".into());
+            }
             Self::Index(name) => target
                 .inventory
                 .indexes
