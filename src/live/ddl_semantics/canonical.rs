@@ -948,14 +948,11 @@ fn translated_alter_table_post_state(
 }
 
 /// Dropping and re-adding one column resets its values even when the final schema is unchanged.
-fn reject_guarded_drop_and_readd(ast: &ParsedAlterTableAst) -> Result<(), String> {
+fn reject_drop_and_readd(ast: &ParsedAlterTableAst) -> Result<(), String> {
     let readded = ast.clauses.iter().find_map(|clause| {
         let ParsedAlterClause::DropColumn(dropped) = clause else {
             return None;
         };
-        if !dropped.if_exists {
-            return None;
-        }
         ast.clauses.iter().find_map(|other| match other {
             ParsedAlterClause::AddColumn(added)
                 if added.name.eq_ignore_ascii_case(&dropped.name) =>
@@ -967,7 +964,7 @@ fn reject_guarded_drop_and_readd(ast: &ParsedAlterTableAst) -> Result<(), String
     });
     match readded {
         Some(name) => Err(format!(
-            "guarded DROP COLUMN `{name}` re-adds the same column in one ALTER"
+            "DROP COLUMN `{name}` re-adds the same column in one ALTER"
         )),
         None => Ok(()),
     }
@@ -980,7 +977,7 @@ pub(super) fn validate_guarded_clause_pre_state(
     target: &SemanticSchemaSnapshot,
     ast: &ParsedAlterTableAst,
 ) -> Result<(), String> {
-    reject_guarded_drop_and_readd(ast)?;
+    reject_drop_and_readd(ast)?;
     let mut guarded = 0;
     let mut present = 0;
     for clause in &ast.clauses {
