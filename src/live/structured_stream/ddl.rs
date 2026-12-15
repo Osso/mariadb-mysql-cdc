@@ -289,21 +289,27 @@ where
     let mode = source_sql_mode(event)?;
     let operation =
         super::super::ddl_semantics::parse_ddl_operation_with_mode(&ddl_event.raw_sql, mode).ok();
-    let create_table_requires_evidence_sql = operation
+    let planned_alter = operation
+        .as_ref()
+        .and_then(|operation| operation.alter_table_ast.as_ref())
+        .is_some_and(|ast| ast.needs_guarded_replay_plan());
+    let planned_create = operation
         .as_ref()
         .is_some_and(|operation| operation.create_table_ast.is_some());
-    let (transformation, mut evidence) = if create_table_requires_evidence_sql {
+    let (transformation, mut evidence) = if planned_create || planned_alter {
         let evidence =
             capture_automatic_ddl_evidence(semantic_inventory, journal, ddl_event, event)?;
-        let target_sql = evidence.generated_sql.clone().ok_or_else(|| {
-            ApplyBinlogError::Statement(
-                "CREATE TABLE evidence is missing deterministic generated SQL".to_string(),
-            )
-        })?;
+        if evidence.transformation_version != DDL_TRANSFORMATION_VERSION
+            || (planned_create && evidence.generated_sql.is_none())
+        {
+            return Err(ApplyBinlogError::Statement(
+                "DDL evidence is missing a deterministic replay plan".to_string(),
+            ));
+        }
         (
             DdlTransformation {
                 version: DDL_TRANSFORMATION_VERSION,
-                target_sql: Some(target_sql),
+                target_sql: evidence.generated_sql.clone(),
             },
             evidence,
         )

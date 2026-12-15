@@ -6,6 +6,9 @@ use super::model::{
 };
 use serde_json::json;
 
+mod alter_guards;
+pub(super) use alter_guards::effective_alter_clauses;
+
 pub fn build_fenced_create_table_evidence(
     operation: &DdlOperation,
     target: &SemanticSchemaSnapshot,
@@ -179,15 +182,35 @@ pub fn build_semantic_evidence(
     target: &SemanticSchemaSnapshot,
     source: &SemanticSchemaSnapshot,
 ) -> Result<DdlSemanticEvidence, String> {
-    let canonical_ast = canonical_ast_with_target(operation, target)?;
-    let pre_state = canonical_pre_state(operation, target)?;
-    let expected_post_state = canonical_post_state(operation, target, source)?;
+    if let Some(ast) = &operation.alter_table_ast {
+        let effective = effective_alter_clauses(target, ast)?;
+        return build_alter_evidence(operation, target, ast, &effective);
+    }
     Ok(DdlSemanticEvidence {
         transformation_version: String::new(),
         generated_sql: None,
-        canonical_ast,
-        pre_state,
-        expected_post_state,
+        canonical_ast: canonical_ast(operation)?,
+        pre_state: canonical_pre_state(operation, target)?,
+        expected_post_state: canonical_post_state(operation, target, source)?,
+    })
+}
+
+pub(super) fn build_alter_evidence(
+    operation: &DdlOperation,
+    target: &SemanticSchemaSnapshot,
+    ast: &ParsedAlterTableAst,
+    effective: &[usize],
+) -> Result<DdlSemanticEvidence, String> {
+    let mut expected = target.clone();
+    for &index in effective {
+        apply_alter_clause(&mut expected, ast, &ast.clauses[index])?;
+    }
+    Ok(DdlSemanticEvidence {
+        transformation_version: String::new(),
+        generated_sql: None,
+        canonical_ast: canonical_ast_with_target(operation, target, effective)?,
+        pre_state: canonical_pre_state(operation, target)?,
+        expected_post_state: canonical_alter_structure_state(&expected, ast)?,
     })
 }
 
@@ -225,6 +248,7 @@ pub(super) fn build_plain_drop_evidence(
 fn canonical_ast_with_target(
     operation: &DdlOperation,
     target: &SemanticSchemaSnapshot,
+    effective: &[usize],
 ) -> Result<String, String> {
     let needs_binding = operation.alter_table_ast.as_ref().is_some_and(|ast| {
         ast.clauses.iter().any(|clause| {
@@ -244,7 +268,8 @@ fn canonical_ast_with_target(
     let ast = bound.alter_table_ast.as_mut().expect("COALESCE ALTER AST");
     let original_ast = ast.clone();
     let mut state = target.clone();
-    for clause in &mut ast.clauses {
+    for &index in effective {
+        let clause = &mut ast.clauses[index];
         if let ParsedAlterClause::AddColumn(column) = clause {
             let table = find_table(&state, &ast.table)
                 .ok_or_else(|| format!("ALTER TABLE target `{}` is missing", ast.table))?;
@@ -291,9 +316,6 @@ fn canonical_post_state(
     target: &SemanticSchemaSnapshot,
     source: &SemanticSchemaSnapshot,
 ) -> Result<String, String> {
-    if operation.alter_table_ast.is_some() {
-        return translated_alter_table_post_state(target, operation);
-    }
     if operation.table_operation_ast.is_some() {
         return super::table_operations::expected(target, operation);
     }
@@ -931,128 +953,6 @@ fn canonical_add_column_ast_value(column: &ParsedAddColumnAst) -> serde_json::Va
     value
 }
 
-fn translated_alter_table_post_state(
-    target: &SemanticSchemaSnapshot,
-    operation: &DdlOperation,
-) -> Result<String, String> {
-    let ast = operation
-        .alter_table_ast
-        .as_ref()
-        .ok_or_else(|| "ALTER TABLE DDL lacks parsed AST".to_string())?;
-    validate_guarded_clause_pre_state(target, ast)?;
-    let mut expected = target.clone();
-    for clause in effective_alter_clauses(target, ast) {
-        apply_alter_clause(&mut expected, ast, clause)?;
-    }
-    canonical_alter_structure_state(&expected, ast)
-}
-
-pub(super) fn effective_alter_clauses<'a>(
-    target: &'a SemanticSchemaSnapshot,
-    ast: &'a ParsedAlterTableAst,
-) -> impl Iterator<Item = &'a ParsedAlterClause> {
-    let table = find_table(target, &ast.table);
-    let column_existed = move |name: &str| {
-        table.is_some_and(|table| {
-            table
-                .columns
-                .iter()
-                .any(|c| c.name.eq_ignore_ascii_case(name))
-        })
-    };
-    // MariaDB checks guards on a drop/re-add pair before it changes the table.
-    ast.clauses
-        .iter()
-        .enumerate()
-        .filter_map(move |(index, clause)| {
-            let skip = match clause {
-                ParsedAlterClause::AddColumn(column) if column.if_not_exists => {
-                    is_readded_column(ast, index) && column_existed(&column.name)
-                }
-                ParsedAlterClause::DropColumn(column) if column.if_exists => {
-                    ast.readds_dropped_column(index) && !column_existed(&column.name)
-                }
-                _ => false,
-            };
-            (!skip).then_some(clause)
-        })
-}
-
-fn is_readded_column(ast: &ParsedAlterTableAst, add_index: usize) -> bool {
-    let ParsedAlterClause::AddColumn(added) = &ast.clauses[add_index] else {
-        return false;
-    };
-    ast.clauses[..add_index].iter().any(|clause| {
-        matches!(clause, ParsedAlterClause::DropColumn(dropped)
-            if dropped.name.eq_ignore_ascii_case(&added.name))
-    })
-}
-
-/// MySQL 8 has no `IF NOT EXISTS` for ADD COLUMN/INDEX, so guarded clauses execute unguarded
-/// only when every guarded object is absent, or prove a no-op when every one already exists
-/// with its exact definition. Partial presence fails closed.
-pub(super) fn validate_guarded_clause_pre_state(
-    target: &SemanticSchemaSnapshot,
-    ast: &ParsedAlterTableAst,
-) -> Result<(), String> {
-    // Pairs use MariaDB's guard semantics, not the independent-add convergence check.
-    let guarded_additions = ast
-        .clauses
-        .iter()
-        .enumerate()
-        .filter_map(|(index, clause)| {
-            (is_guarded_addition(clause) && !is_readded_column(ast, index)).then_some(clause)
-        });
-    let mut guarded = 0;
-    let mut present = 0;
-    for clause in guarded_additions.clone() {
-        guarded += 1;
-        present += usize::from(guarded_addition_exists(target, &ast.table, clause)?);
-    }
-    if guarded > 0
-        && present == guarded
-        && ast.clauses.iter().any(|clause| {
-            matches!(clause, ParsedAlterClause::DropIndex(index) if index.if_exists
-            && table_indexes(target, &ast.table).iter().any(|item| item.name == index.name))
-        })
-    {
-        return Err("guarded ALTER final additions exist but dropped index remains".into());
-    }
-    if guarded > 0
-        && present == guarded
-        && ast.clauses.iter().enumerate().any(|(index, clause)| {
-            matches!(clause, ParsedAlterClause::DropColumn(column) if column.if_exists
-            && !ast.readds_dropped_column(index)
-            && find_table(target, &ast.table).is_some_and(|table| table
-                .columns
-                .iter()
-                .any(|item| item.name.eq_ignore_ascii_case(&column.name))))
-        })
-    {
-        return Err("guarded ALTER final additions exist but dropped column remains".into());
-    }
-    if guarded > 0 && present == guarded {
-        if ast.algorithm == Some(ParsedAlterAlgorithm::Instant) {
-            validate_guarded_instant_add_positions(target, ast)?;
-        }
-        let mut final_state = target.clone();
-        for clause in guarded_additions {
-            apply_alter_clause(&mut final_state, ast, clause)?;
-        }
-        if final_state != *target {
-            return Err("guarded ALTER additions exist but final state is partial".into());
-        }
-        return Ok(());
-    }
-    if present == 0 {
-        return Ok(());
-    }
-    Err(format!(
-        "guarded ALTER TABLE target `{}` has partial pre-state",
-        ast.table
-    ))
-}
-
 fn validate_guarded_instant_add_positions(
     target: &SemanticSchemaSnapshot,
     ast: &ParsedAlterTableAst,
@@ -1071,7 +971,7 @@ fn validate_guarded_instant_add_positions(
         let actual = table
             .columns
             .iter()
-            .position(|item| item.name == *name)
+            .position(|item| item.name.eq_ignore_ascii_case(name))
             .ok_or_else(|| {
                 format!("guarded INSTANT ADD COLUMN target `{table_name}`.`{name}` is missing")
             })?;
@@ -1088,49 +988,15 @@ fn validate_guarded_instant_add_positions(
     Ok(())
 }
 
-pub(super) fn guarded_addition_exists(
-    target: &SemanticSchemaSnapshot,
-    table: &str,
-    clause: &ParsedAlterClause,
-) -> Result<bool, String> {
-    Ok(match clause {
-        ParsedAlterClause::AddColumn(column) if column.if_not_exists => find_table(target, table)
-            .ok_or_else(|| format!("ALTER TABLE target `{table}` is missing"))?
-            .columns
-            .iter()
-            .any(|item| item.name == column.name),
-        ParsedAlterClause::AddKey {
-            index,
-            if_not_exists: true,
-        } => table_indexes(target, table)
-            .iter()
-            .any(|item| item.name == index.name),
-        ParsedAlterClause::AddCheck {
-            constraint,
-            if_not_exists: true,
-        } => affected_checks(target, table)?
-            .iter()
-            .any(|(name, _, _)| name == &constraint.name),
-        _ => false,
-    })
-}
-
-fn is_guarded_addition(clause: &ParsedAlterClause) -> bool {
-    match clause {
-        ParsedAlterClause::AddColumn(column) => column.if_not_exists,
-        ParsedAlterClause::AddKey { if_not_exists, .. }
-        | ParsedAlterClause::AddCheck { if_not_exists, .. } => *if_not_exists,
-        _ => false,
-    }
-}
-
 pub(super) fn apply_alter_clause(
     expected: &mut SemanticSchemaSnapshot,
     ast: &ParsedAlterTableAst,
     clause: &ParsedAlterClause,
 ) -> Result<(), String> {
     match clause {
-        ParsedAlterClause::AddColumn(column) => apply_add_column(expected, &ast.table, column),
+        ParsedAlterClause::AddColumn(column) => {
+            apply_add_column(expected, &ast.table, column, false)
+        }
         ParsedAlterClause::ModifyColumn(column) => {
             apply_modify_column(expected, &ast.table, column)
         }
@@ -1156,17 +1022,30 @@ pub(super) fn apply_alter_clause(
             }
             apply_rename_column(expected, &ast.table, old_name, new_name)
         }
-        ParsedAlterClause::AddKey {
-            index,
-            if_not_exists,
-        } => apply_add_key(expected, index, *if_not_exists),
-        ParsedAlterClause::AddCheck {
-            constraint,
-            if_not_exists,
-        } => apply_add_check(expected, &ast.table, constraint, *if_not_exists),
+        ParsedAlterClause::AddKey { index, .. } => apply_add_key(expected, index, false),
+        ParsedAlterClause::AddCheck { constraint, .. } => {
+            apply_add_check(expected, &ast.table, constraint, false)
+        }
         ParsedAlterClause::AddForeignKey(key) => apply_add_foreign_key(expected, &ast.table, key),
         ParsedAlterClause::DropColumn(column) => apply_drop_column(expected, &ast.table, column),
         ParsedAlterClause::DropIndex(index) => apply_drop_index(expected, &ast.table, index),
+    }
+}
+
+fn validate_converged_addition(
+    expected: &mut SemanticSchemaSnapshot,
+    ast: &ParsedAlterTableAst,
+    clause: &ParsedAlterClause,
+) -> Result<(), String> {
+    match clause {
+        ParsedAlterClause::AddColumn(column) => {
+            apply_add_column(expected, &ast.table, column, true)
+        }
+        ParsedAlterClause::AddKey { index, .. } => apply_add_key(expected, index, true),
+        ParsedAlterClause::AddCheck { constraint, .. } => {
+            apply_add_check(expected, &ast.table, constraint, true)
+        }
+        _ => unreachable!("only guarded additions can converge"),
     }
 }
 
@@ -1489,6 +1368,7 @@ fn apply_add_column(
     expected: &mut SemanticSchemaSnapshot,
     table_name: &str,
     column: &ParsedAddColumnAst,
+    check_convergence: bool,
 ) -> Result<(), String> {
     let table = expected
         .inventory
@@ -1499,12 +1379,21 @@ fn apply_add_column(
     let existing_index = table
         .columns
         .iter()
-        .position(|item| item.name == column.name);
+        .position(|item| item.name.eq_ignore_ascii_case(&column.name));
     let bound_column = bind_generated_add_column(table, table_name, column)?;
     let column = &bound_column;
     let insertion = add_column_insertion_index(table, table_name, column, existing_index)?;
-    let expected_column = expected_added_column(table, table_name, column, insertion)?;
+    let mut expected_column = expected_added_column(table, table_name, column, insertion)?;
     if let Some(index) = existing_index {
+        if column.if_not_exists && !check_convergence {
+            return Err(format!(
+                "effective ADD COLUMN `{table_name}`.`{}` conflicts with another ALTER clause",
+                column.name
+            ));
+        }
+        if check_convergence {
+            expected_column.name.clone_from(&table.columns[index].name);
+        }
         if index == insertion && table.columns[index] == expected_column {
             return Ok(());
         }
@@ -1791,9 +1680,6 @@ fn apply_drop_column(
         .iter()
         .position(|item| item.name.eq_ignore_ascii_case(&column.name))
     else {
-        if column.if_exists {
-            return Ok(());
-        }
         return Err(format!(
             "DROP COLUMN target `{table_name}` lacks `{}`",
             column.name
@@ -1816,7 +1702,7 @@ fn apply_drop_index(
         !target_index.table.eq_ignore_ascii_case(table_name)
             || !target_index.name.eq_ignore_ascii_case(&index.name)
     });
-    if expected.inventory.indexes.len() == before && !index.if_exists {
+    if expected.inventory.indexes.len() == before {
         return Err(format!(
             "DROP INDEX target `{table_name}` lacks `{}`",
             index.name
@@ -1831,8 +1717,14 @@ fn apply_add_key(
     if_not_exists: bool,
 ) -> Result<(), String> {
     let (table, indexes) = validate_index_table(expected, ast)?;
-    if if_not_exists && let Some(existing) = indexes.iter().find(|index| index.name == ast.name) {
-        if **existing == index_inventory_from_ast(ast) {
+    if if_not_exists
+        && let Some(existing) = indexes
+            .iter()
+            .find(|index| index.name.eq_ignore_ascii_case(&ast.name))
+    {
+        let mut wanted = index_inventory_from_ast(ast);
+        wanted.name.clone_from(&existing.name);
+        if **existing == wanted {
             return Ok(());
         }
         return Err(format!(
@@ -1959,7 +1851,10 @@ fn validate_create_index(
     allow_unique: bool,
 ) -> Result<(), String> {
     validate_parsed_index_ast(ast, table, foreign_keys, allow_unique)?;
-    if indexes.iter().any(|index| index.name == ast.name) {
+    if indexes
+        .iter()
+        .any(|index| index.name.eq_ignore_ascii_case(&ast.name))
+    {
         return Err(format!(
             "index `{}` already exists in fenced target pre-state",
             ast.name

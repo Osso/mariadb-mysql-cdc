@@ -267,18 +267,29 @@ pub struct ParsedAlterTableAst {
 }
 
 impl ParsedAlterTableAst {
-    pub(super) fn readds_dropped_column(&self, drop_index: usize) -> bool {
-        let ParsedAlterClause::DropColumn(dropped) = &self.clauses[drop_index] else {
-            return false;
-        };
-        self.clauses[drop_index + 1..].iter().any(|clause| {
+    pub(crate) fn needs_guarded_replay_plan(&self) -> bool {
+        self.recreates_column()
+            || self.clauses.iter().any(|clause| match clause {
+                ParsedAlterClause::AddColumn(column) => column.if_not_exists,
+                ParsedAlterClause::DropColumn(column) => column.if_exists,
+                ParsedAlterClause::DropIndex(index) => index.if_exists,
+                ParsedAlterClause::AddKey { if_not_exists, .. }
+                | ParsedAlterClause::AddCheck { if_not_exists, .. } => *if_not_exists,
+                _ => false,
+            })
+    }
+
+    pub(super) fn adds_column(&self, name: &str) -> bool {
+        self.clauses.iter().any(|clause| {
             matches!(clause, ParsedAlterClause::AddColumn(added)
-                if added.name.eq_ignore_ascii_case(&dropped.name))
+                if added.name.eq_ignore_ascii_case(name))
         })
     }
 
     pub(crate) fn recreates_column(&self) -> bool {
-        (0..self.clauses.len()).any(|index| self.readds_dropped_column(index))
+        self.clauses.iter().any(|clause| {
+            matches!(clause, ParsedAlterClause::DropColumn(dropped) if self.adds_column(&dropped.name))
+        })
     }
 }
 

@@ -307,6 +307,29 @@ fn run_stream_with_source_only_approval(
     position_approval: Option<&str>,
     source_only_approval: Option<&str>,
 ) -> Child {
+    let mut command = stream_command(
+        source_port,
+        target_port,
+        ca_file,
+        start_file,
+        start_position,
+    );
+    if let Some(approval) = position_approval {
+        command.env("CDC_APPROVED_DDL_POSITION_REPAIR", approval);
+    }
+    if let Some(approval) = source_only_approval {
+        command.env("CDC_APPROVED_SOURCE_ONLY_CREATE_GROUP", approval);
+    }
+    command.spawn().expect("start actual stream-binlog process")
+}
+
+fn stream_command(
+    source_port: u16,
+    target_port: u16,
+    ca_file: &Path,
+    start_file: &str,
+    start_position: u64,
+) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_mariadb-mysql-cdc"));
     command
         .args([
@@ -345,18 +368,10 @@ fn run_stream_with_source_only_approval(
         .env("ZERO_DDL_SOURCE_PASSWORD", SOURCE_PASSWORD)
         .env("ZERO_DDL_TARGET_PASSWORD", TARGET_PASSWORD)
         .env_remove("CDC_APPROVED_DDL_POSITION_REPAIR")
-        .env_remove("CDC_APPROVED_SOURCE_ONLY_CREATE_GROUP");
-    if let Some(approval) = position_approval {
-        command.env("CDC_APPROVED_DDL_POSITION_REPAIR", approval);
-    }
-    if let Some(approval) = source_only_approval {
-        command.env("CDC_APPROVED_SOURCE_ONLY_CREATE_GROUP", approval);
-    }
-    command
+        .env_remove("CDC_APPROVED_SOURCE_ONLY_CREATE_GROUP")
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("start actual stream-binlog process")
+        .stderr(Stdio::piped());
+    command
 }
 
 fn stop_running_stream(mut child: Child, duration: Duration, context: &str) -> Output {
@@ -982,6 +997,162 @@ fn drop_and_readd_with_present_guarded_add_leaves_column_absent() {
     assert_eq!(
         journal.trim(),
         "checkpointed\t0\tALTER TABLE `source_seed` DROP COLUMN `value_text`"
+    );
+}
+
+#[test]
+#[ignore = "starts locally available MariaDB 11.8.8 and MySQL 8.4.11 containers; images are never pulled"]
+fn reset_replays_shared_pre_statement_guards() {
+    let fixture = NativeDdlFixture::start("reset-guards", "--binlog-legacy-event-pos=ON");
+    for db in [&fixture.source, &fixture.target] {
+        db.sql(
+            "root",
+            ROOT_PASSWORD,
+            "SET SESSION sql_log_bin=0; ALTER TABLE zero_ddl_fixture.source_seed ADD UNIQUE KEY ux (id);",
+        );
+    }
+    fixture.source.sql(
+        "root",
+        ROOT_PASSWORD,
+        "USE zero_ddl_fixture;
+         ALTER TABLE source_seed DROP COLUMN value_text, ADD COLUMN value_text VARCHAR(32) NULL,
+            DROP INDEX ux, ADD UNIQUE KEY IF NOT EXISTS UX (id);
+         ALTER TABLE source_seed ADD COLUMN IF NOT EXISTS c VARCHAR(16) NULL, DROP COLUMN IF EXISTS C;
+         ALTER TABLE source_seed DROP COLUMN IF EXISTS d, ADD COLUMN IF NOT EXISTS d VARCHAR(16) NULL,
+            ADD COLUMN IF NOT EXISTS D VARCHAR(32) NULL;
+         INSERT INTO later_rows VALUES (104, 'after guarded alterations');",
+    );
+    wait_for_later_row(&fixture, 104);
+    for db in [&fixture.source, &fixture.target] {
+        let state = db.sql(
+            "root",
+            ROOT_PASSWORD,
+            "SELECT COLUMN_NAME, COLUMN_TYPE FROM information_schema.columns
+             WHERE TABLE_SCHEMA='zero_ddl_fixture' AND TABLE_NAME='source_seed' ORDER BY ORDINAL_POSITION;
+             SELECT INDEX_NAME FROM information_schema.statistics
+             WHERE TABLE_SCHEMA='zero_ddl_fixture' AND TABLE_NAME='source_seed' ORDER BY INDEX_NAME;",
+        );
+        assert_eq!(
+            state.trim(),
+            "id\tint\nvalue_text\tvarchar(32)\nc\tvarchar(16)\nd\tvarchar(16)\nPRIMARY"
+        );
+    }
+    let journal = fixture.target.sql(
+        "root",
+        ROOT_PASSWORD,
+        "SELECT status, generated_sql FROM cdc.ddl_replay_journal
+         WHERE raw_sql LIKE 'ALTER TABLE source_seed %' ORDER BY event_start_position;",
+    );
+    assert_eq!(
+        journal.trim(),
+        concat!(
+            "checkpointed\tALTER TABLE `source_seed` DROP COLUMN `value_text`, ADD COLUMN `value_text` VARCHAR(32) NULL DEFAULT NULL, DROP INDEX `ux`\n",
+            "checkpointed\tALTER TABLE `source_seed` ADD COLUMN `c` VARCHAR(16) NULL DEFAULT NULL\n",
+            "checkpointed\tALTER TABLE `source_seed` ADD COLUMN `d` VARCHAR(16) NULL DEFAULT NULL",
+        )
+    );
+}
+
+#[cfg(feature = "integration-failpoints")]
+#[test]
+#[ignore = "starts locally available MariaDB 11.8.8 and MySQL 8.4.11 containers; images are never pulled"]
+fn equal_schema_reset_crash_before_target_execution_stays_blocked() {
+    assert_equal_schema_reset_crash("prepare-failure", "after-journal-prepare", "copied");
+}
+
+#[cfg(feature = "integration-failpoints")]
+#[test]
+#[ignore = "starts locally available MariaDB 11.8.8 and MySQL 8.4.11 containers; images are never pulled"]
+fn equal_schema_reset_crash_after_target_execution_stays_blocked() {
+    assert_equal_schema_reset_crash(
+        "post-ddl-pre-applied",
+        "after-ddl-before-journal-applied",
+        "NULL",
+    );
+}
+
+#[cfg(feature = "integration-failpoints")]
+fn assert_equal_schema_reset_crash(failpoint: &str, boundary: &str, target_value: &str) {
+    let fixture = NativeDdlFixture::start(failpoint, "--binlog-legacy-event-pos=ON");
+    let target = &fixture.target;
+    target.sql(
+        "root",
+        ROOT_PASSWORD,
+        "INSERT INTO zero_ddl_fixture.source_seed VALUES (1, 'copied');",
+    );
+    let checkpoint_query = format!(
+        "SELECT checkpoint_json FROM cdc.stream_checkpoint WHERE checkpoint_name='{CHECKPOINT_NAME}';"
+    );
+    let checkpoint = target.sql("root", ROOT_PASSWORD, &checkpoint_query);
+    assert!(!checkpoint.trim().is_empty());
+    fixture.source.sql(
+        "root",
+        ROOT_PASSWORD,
+        "USE zero_ddl_fixture;
+         ALTER TABLE source_seed DROP COLUMN IF EXISTS VALUE_TEXT, ADD COLUMN value_text VARCHAR(32) NULL;
+         INSERT INTO later_rows VALUES (105, 'must not replay');",
+    );
+    let mut command = stream_command(
+        fixture.source_port,
+        fixture.target_port,
+        &fixture.ca_file,
+        &fixture.binlog_file,
+        fixture.initial_position,
+    );
+    let crashed = wait_for_process_exit(
+        command
+            .args(["--integration-failpoint", failpoint])
+            .spawn()
+            .unwrap(),
+        Duration::from_secs(25),
+        boundary,
+    );
+    let stderr = String::from_utf8_lossy(&crashed.stderr);
+    assert_eq!(crashed.status.code(), Some(70), "{stderr}");
+    assert!(
+        stderr.contains(&format!("cdc_integration_failpoint boundary={boundary}")),
+        "{stderr}"
+    );
+    assert_reset_crash_state(target, "prepared", target_value);
+    for _ in 0..2 {
+        let restarted = run_stream(
+            fixture.source_port,
+            fixture.target_port,
+            &fixture.ca_file,
+            &fixture.binlog_file,
+            fixture.initial_position,
+            None,
+        );
+        let output =
+            wait_for_process_exit(restarted, Duration::from_secs(25), "blocked reset restart");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains("blocked"),
+            "{stderr}"
+        );
+        assert_reset_crash_state(target, "blocked", target_value);
+        assert_eq!(
+            target.sql("root", ROOT_PASSWORD, &checkpoint_query),
+            checkpoint
+        );
+    }
+}
+
+#[cfg(feature = "integration-failpoints")]
+fn assert_reset_crash_state(target: &Container, status: &str, value: &str) {
+    let actual = target.sql(
+        "root",
+        ROOT_PASSWORD,
+        "SELECT status, BINARY pre_state = BINARY expected_post_state, generated_sql
+         FROM cdc.ddl_replay_journal WHERE raw_sql LIKE 'ALTER TABLE source_seed %';
+         SELECT value_text FROM zero_ddl_fixture.source_seed WHERE id=1;
+         SELECT COUNT(*) FROM zero_ddl_fixture.later_rows;",
+    );
+    assert_eq!(
+        actual.trim(),
+        format!(
+            "{status}\t1\tALTER TABLE `source_seed` DROP COLUMN `value_text`, ADD COLUMN `value_text` VARCHAR(32) NULL DEFAULT NULL\n{value}\n0"
+        )
     );
 }
 

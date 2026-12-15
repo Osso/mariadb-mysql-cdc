@@ -126,6 +126,82 @@ fn drop_and_readd_with_absent_unguarded_drop_fails() {
     assert!(error.contains("lacks `text_flag`"), "{error}");
 }
 
+#[test]
+fn reset_uses_pre_statement_guard_for_dropped_index() {
+    let expected = hot_takes_with(&["d", "c"]);
+    let mut target = expected.clone();
+    let mut index = fixture_index(0);
+    index.table = "home_feed_hot_takes".into();
+    index.name = "ux".into();
+    index.unique = true;
+    index.columns[0].name = "d".into();
+    index.columns[0].prefix_length = None;
+    target.inventory.indexes.push(index);
+    assert_drop_and_readd_sql(
+        "ALTER TABLE home_feed_hot_takes DROP COLUMN c, ADD COLUMN c VARCHAR(16) NULL, DROP INDEX ux, ADD UNIQUE KEY IF NOT EXISTS ux (d)",
+        &target,
+        &expected,
+        "ALTER TABLE `home_feed_hot_takes` DROP COLUMN `c`, ADD COLUMN `c` VARCHAR(16) NULL DEFAULT NULL, DROP INDEX `ux`",
+    );
+}
+
+#[test]
+fn guarded_add_then_drop_of_absent_column_keeps_add() {
+    let sql = "ALTER TABLE home_feed_hot_takes ADD COLUMN IF NOT EXISTS c VARCHAR(16) NULL, DROP COLUMN IF EXISTS c";
+    let absent = hot_takes_with(&[]);
+    let present = hot_takes_with(&["c"]);
+    assert_drop_and_readd_sql(
+        sql,
+        &absent,
+        &present,
+        "ALTER TABLE `home_feed_hot_takes` ADD COLUMN `c` VARCHAR(16) NULL DEFAULT NULL",
+    );
+    assert_drop_and_readd_sql(
+        sql,
+        &present,
+        &absent,
+        "ALTER TABLE `home_feed_hot_takes` DROP COLUMN `c`",
+    );
+}
+
+#[test]
+fn guarded_reset_deduplicates_case_variants_of_the_add() {
+    assert_drop_and_readd_sql(
+        "ALTER TABLE home_feed_hot_takes DROP COLUMN IF EXISTS c, ADD COLUMN IF NOT EXISTS c VARCHAR(16) NULL, ADD COLUMN IF NOT EXISTS C VARCHAR(16) NULL",
+        &hot_takes_with(&[]),
+        &hot_takes_with(&["c"]),
+        "ALTER TABLE `home_feed_hot_takes` ADD COLUMN `c` VARCHAR(16) NULL DEFAULT NULL",
+    );
+}
+
+#[test]
+fn guarded_reset_deduplicates_index_and_drop_guards() {
+    let target = hot_takes_with(&["d", "c"]);
+    let mut expected = target.clone();
+    let mut index = fixture_index(0);
+    index.table = "home_feed_hot_takes".into();
+    index.name = "ux".into();
+    index.unique = true;
+    index.columns[0].name = "d".into();
+    index.columns[0].prefix_length = None;
+    expected.inventory.indexes.push(index);
+    assert_drop_and_readd_sql(
+        "ALTER TABLE home_feed_hot_takes DROP COLUMN IF EXISTS c, DROP COLUMN IF EXISTS C, ADD COLUMN c VARCHAR(16) NULL, ADD UNIQUE KEY IF NOT EXISTS ux (d), DROP INDEX IF EXISTS UX, ADD UNIQUE INDEX IF NOT EXISTS UX (c)",
+        &target,
+        &expected,
+        "ALTER TABLE `home_feed_hot_takes` DROP COLUMN `c`, ADD COLUMN `c` VARCHAR(16) NULL DEFAULT NULL, ADD UNIQUE KEY `ux` (`d`)",
+    );
+}
+
+#[test]
+fn conflicting_key_types_stay_blocked() {
+    let sql = "ALTER TABLE home_feed_hot_takes DROP COLUMN c, ADD COLUMN c VARCHAR(16) NULL, ADD KEY ux (d), ADD UNIQUE KEY IF NOT EXISTS UX (d)";
+    let target = hot_takes_with(&["d", "c"]);
+    let operation = parse_ddl_operation(sql).unwrap();
+    assert!(transform_production_alter_table_with_target(sql, &target).is_err());
+    assert!(build_semantic_evidence(&operation, &target, &target).is_err());
+}
+
 fn assert_drop_and_readd_sql(
     sql: &str,
     target: &SemanticSchemaSnapshot,

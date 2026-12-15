@@ -801,25 +801,7 @@ impl LiveDdlSemanticInventory {
                 matches!(clause, model::ParsedAlterClause::AlterColumnDefault { .. })
             });
             if alters_default
-                || ast.recreates_column()
-                || ast.clauses.iter().any(|clause| {
-                    matches!(
-                        clause,
-                        model::ParsedAlterClause::AddCheck {
-                            if_not_exists: true,
-                            ..
-                        } | model::ParsedAlterClause::DropIndex(model::ParsedDropIndexAst {
-                            if_exists: true,
-                            ..
-                        }) | model::ParsedAlterClause::DropColumn(model::ParsedDropColumnAst {
-                            if_exists: true,
-                            ..
-                        }) | model::ParsedAlterClause::AddKey {
-                            index: model::ParsedIndexAst { unique: true, .. },
-                            if_not_exists: true,
-                        }
-                    )
-                })
+                || ast.needs_guarded_replay_plan()
                 || transform::is_approved_llm_audit_turns_alter(sql)
             {
                 let operation = parse_semantic_operation_with_mode(sql, mode)?;
@@ -864,7 +846,7 @@ impl LiveDdlSemanticInventory {
             return evidence;
         }
         if requires_translated_evidence(sql, operation) {
-            return capture_translated_evidence(self, operation, &target_before);
+            return capture_translated_evidence(self, sql, operation, &target_before);
         }
         capture_source_evidence(
             self,
@@ -1322,11 +1304,24 @@ fn capture_fenced_create_table_evidence(
 
 fn capture_translated_evidence(
     inventory: &LiveDdlSemanticInventory,
+    sql: &str,
     operation: &DdlOperation,
     target_before: &SemanticSchemaSnapshot,
 ) -> Result<DdlSemanticEvidence, String> {
     let target_after = inventory.target_snapshot(operation)?;
     validate_target_snapshot_consistency(target_before, &target_after)?;
+    if let Some(ast) = &operation.alter_table_ast
+        && ast.needs_guarded_replay_plan()
+    {
+        let effective = canonical::effective_alter_clauses(target_before, ast)?;
+        let transformation =
+            transform::transform_effective_alter(sql, target_before, ast, &effective)?;
+        let mut evidence =
+            canonical::build_alter_evidence(operation, target_before, ast, &effective)?;
+        evidence.transformation_version = transformation.version.to_string();
+        evidence.generated_sql = transformation.target_sql;
+        return Ok(evidence);
+    }
     build_semantic_evidence(operation, target_before, target_before)
 }
 
