@@ -246,6 +246,14 @@ The [bounded INSTANT ADD contract](specs/ddl-transformation.md#current-implement
 now admits that combination without relaxing any algorithm or guard. Do not
 strip or substitute `ALGORITHM=INSTANT` to recover the event.
 
+The `comics_assets_files.nsfw_score` ALTER at `mysqld-bin.003816:581119478`
+had the same marker because the shared column-type parser rejected
+`decimal(5,4) unsigned` (`unsupported column type qualifier unsigned`); the
+`ALGORITHM=INSTANT`, multiline `COMMENT`, and `AFTER` parts were already
+modeled. The [DECIMAL UNSIGNED contract](specs/ddl-transformation.md#current-implemented-slice)
+now keeps `UNSIGNED` in target SQL. The existing `translation_pending` row is
+promoted automatically when the new image reprocesses the event.
+
 ### Row-binlog `CREATE TABLE ... SELECT` recovery
 
 The automatic replicated CTAS contract, full-group validation, restart behavior,

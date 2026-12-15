@@ -3,6 +3,8 @@ use super::*;
 
 const PASS_IT_ON_POSTS_INSTANT_ADD: &str =
     include_str!("../../../../fixtures/ddl/alter-pass-it-on-posts.sql");
+const COMICS_ASSETS_FILES_NSFW_SCORE: &str =
+    include_str!("../../../../fixtures/ddl/alter-comics-assets-files-nsfw-score.sql");
 const RELEASES_INSTANT_ADD: &str = "/* inert */ ALTER TABLE releases ADD COLUMN free_read_start DATETIME NULL DEFAULT NULL, ADD COLUMN free_read_end DATETIME NULL DEFAULT NULL, ALGORITHM=INSTANT";
 
 #[test]
@@ -257,4 +259,50 @@ fn expected_with_columns(
         });
     }
     expected
+}
+
+#[test]
+fn comics_assets_files_nsfw_score_preserves_unsigned_decimal_comment_and_position() {
+    let source = COMICS_ASSETS_FILES_NSFW_SCORE;
+    let transformation = transform_production_alter_table(source)
+        .expect("observed DECIMAL UNSIGNED INSTANT addition must transform");
+    assert_eq!(
+        transformation.target_sql.as_deref(),
+        Some(concat!(
+            "ALTER TABLE `comics_assets_files` ADD COLUMN `nsfw_score` DECIMAL(5,4) UNSIGNED NULL DEFAULT NULL ",
+            "COMMENT 'Page NSFW scanner explicit probability 0-1; NULL not scanned or scanned before scores were stored' ",
+            "AFTER `nsfw_verdict`, ALGORITHM=INSTANT",
+        ))
+    );
+
+    let target = expected_with_columns(
+        &target_snapshot("comics_assets_files"),
+        &[
+            ("nsfw_verdict", "tinyint unsigned", "tinyint", true, None),
+            ("updated_at", "datetime", "datetime", true, None),
+        ],
+    );
+    let operation = parse_ddl_operation(source).expect("ALTER operation");
+    let evidence = build_semantic_evidence(&operation, &target, &target)
+        .expect("INSTANT DECIMAL UNSIGNED addition must derive semantic evidence");
+    let mut expected = expected_with_columns(
+        &target,
+        &[("nsfw_score", "decimal(5,4) unsigned", "decimal", true, None)],
+    );
+    let columns = &mut expected.inventory.tables[0].columns;
+    let mut added = columns.pop().unwrap();
+    added.comment = "Page NSFW scanner explicit probability 0-1; NULL not scanned or scanned before scores were stored".to_string();
+    let after = columns
+        .iter()
+        .position(|column| column.name == "nsfw_verdict")
+        .unwrap();
+    columns.insert(after + 1, added);
+    for (index, column) in columns.iter_mut().enumerate() {
+        column.ordinal_position = (index + 1) as u32;
+    }
+    assert_eq!(
+        evidence.expected_post_state,
+        super::super::canonical::observe_operation_state(&expected, &operation)
+            .expect("expected comics_assets_files state")
+    );
 }
